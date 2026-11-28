@@ -8,10 +8,15 @@ from anima import (
   ANIMA_DEFAULT_CFG_SKIP_TAIL,
   ANIMA_DEFAULT_LLLITE_STRENGTH,
   ANIMA_DEFAULT_MAX_SIZE,
+  ANIMA_DEFAULT_MOSAIC_BLUR,
+  ANIMA_DEFAULT_MOSAIC_DENOISE,
   ANIMA_DEFAULT_NEGATIVE_PROMPT,
   ANIMA_DEFAULT_SEED,
   ANIMA_DEFAULT_STEPS,
   ANIMA_MAX_CFG_SKIP_TAIL,
+  ANIMA_MAX_MOSAIC_BLUR,
+  ANIMA_MAX_MOSAIC_DENOISE,
+  ANIMA_MIN_MOSAIC_DENOISE,
   anima_cuda_available,
   anima_dependencies_available,
 )
@@ -168,6 +173,25 @@ def get_args(*, cli=False):
     ),
   )
   parser.add_argument(
+    "--anima-mosaic-denoise",
+    type=float,
+    default=ANIMA_DEFAULT_MOSAIC_DENOISE,
+    help=(
+      "partial denoising strength for Anima in mosaic mode "
+      f"({ANIMA_MIN_MOSAIC_DENOISE:.1f}..{ANIMA_MAX_MOSAIC_DENOISE:.1f}, "
+      f"default: {ANIMA_DEFAULT_MOSAIC_DENOISE:.2f}; lower follows the mosaic hint more closely)"
+    ),
+  )
+  parser.add_argument(
+    "--anima-mosaic-blur",
+    type=float,
+    default=ANIMA_DEFAULT_MOSAIC_BLUR,
+    help=(
+      "Gaussian blur radius (px) applied inside the mask before encoding mosaic hints "
+      f"(0.0..{ANIMA_MAX_MOSAIC_BLUR:.1f}, default: 0.0 for auto-detection)"
+    ),
+  )
+  parser.add_argument(
     "--anima-diffusion",
     default="",
     help="filename or path to Anima diffusion .safetensors checkpoint",
@@ -200,8 +224,6 @@ def get_args(*, cli=False):
   args = parser.parse_args()
   if args.model == "lama" and args.is_mosaic:
     parser.error("--model lama can only be used in bar mode")
-  if args.model == "anima" and args.is_mosaic:
-    parser.error("--model anima can only be used in bar mode")
   if cli and args.model == "anima":
     if not anima_dependencies_available():
       parser.error(
@@ -212,6 +234,17 @@ def get_args(*, cli=False):
   if not (0.0 <= args.anima_cfg_skip_tail <= ANIMA_MAX_CFG_SKIP_TAIL):
     parser.error(
       f"--anima-cfg-skip-tail must be between 0.0 and {ANIMA_MAX_CFG_SKIP_TAIL:.1f}"
+    )
+  if not (
+    ANIMA_MIN_MOSAIC_DENOISE <= args.anima_mosaic_denoise <= ANIMA_MAX_MOSAIC_DENOISE
+  ):
+    parser.error(
+      f"--anima-mosaic-denoise must be between {ANIMA_MIN_MOSAIC_DENOISE:.1f} "
+      f"and {ANIMA_MAX_MOSAIC_DENOISE:.1f}"
+    )
+  if not (0.0 <= args.anima_mosaic_blur <= ANIMA_MAX_MOSAIC_BLUR):
+    parser.error(
+      f"--anima-mosaic-blur must be between 0.0 and {ANIMA_MAX_MOSAIC_BLUR:.1f}"
     )
   if args.bar_weights is not None and args.is_mosaic:
     parser.error("--bar-weights can only be used in bar mode")

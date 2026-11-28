@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
   QDoubleSpinBox,
   QGridLayout,
   QGroupBox,
+  QHBoxLayout,
   QLabel,
   QLineEdit,
   QSizePolicy,
@@ -25,10 +26,15 @@ from model import (
   ANIMA_DEFAULT_CFG_SKIP_TAIL,
   ANIMA_DEFAULT_LLLITE_STRENGTH,
   ANIMA_DEFAULT_MAX_SIZE,
+  ANIMA_DEFAULT_MOSAIC_BLUR,
+  ANIMA_DEFAULT_MOSAIC_DENOISE,
   ANIMA_DEFAULT_NEGATIVE_PROMPT,
   ANIMA_DEFAULT_SEED,
   ANIMA_DEFAULT_STEPS,
   ANIMA_MAX_CFG_SKIP_TAIL,
+  ANIMA_MAX_MOSAIC_BLUR,
+  ANIMA_MAX_MOSAIC_DENOISE,
+  ANIMA_MIN_MOSAIC_DENOISE,
   AnimaSettings,
   anima_default_fp8_storage,
   list_anima_files,
@@ -45,6 +51,7 @@ class AnimaSettingsPanel(QGroupBox):
   def __init__(self, *, compact: bool = False, parent=None):
     super().__init__(parent)
     self._compact = compact
+    self._is_mosaic = False
     self._syncing = False
     self._build_ui()
     self.refresh_file_lists()
@@ -67,16 +74,39 @@ class AnimaSettingsPanel(QGroupBox):
     self.negativePromptEdit = QLineEdit(ANIMA_DEFAULT_NEGATIVE_PROMPT)
     self.negativePromptEdit.textChanged.connect(self._emit_changed)
 
+    self.mosaicDenoiseLabel = QLabel()
+    self.mosaicDenoiseSpin = QDoubleSpinBox()
+    self.mosaicDenoiseSpin.setRange(ANIMA_MIN_MOSAIC_DENOISE, ANIMA_MAX_MOSAIC_DENOISE)
+    self.mosaicDenoiseSpin.setSingleStep(0.05)
+    self.mosaicDenoiseSpin.setDecimals(2)
+    self.mosaicDenoiseSpin.setValue(ANIMA_DEFAULT_MOSAIC_DENOISE)
+    self.mosaicDenoiseSpin.valueChanged.connect(self._emit_changed)
+
     if self._compact:
       prompt_grid.addWidget(self.positivePromptLabel, 0, 0)
       prompt_grid.addWidget(self.positivePromptEdit, 1, 0)
       prompt_grid.addWidget(self.negativePromptLabel, 2, 0)
       prompt_grid.addWidget(self.negativePromptEdit, 3, 0)
+      self.mosaicDenoiseRow = QWidget()
+      denoise_layout = QHBoxLayout(self.mosaicDenoiseRow)
+      denoise_layout.setContentsMargins(0, 0, 0, 0)
+      denoise_layout.setSpacing(6)
+      denoise_layout.addWidget(self.mosaicDenoiseLabel)
+      denoise_layout.addWidget(self.mosaicDenoiseSpin, 1)
+      prompt_grid.addWidget(self.mosaicDenoiseRow, 4, 0)
     else:
       prompt_grid.addWidget(self.positivePromptLabel, 0, 0)
       prompt_grid.addWidget(self.positivePromptEdit, 0, 1)
       prompt_grid.addWidget(self.negativePromptLabel, 1, 0)
       prompt_grid.addWidget(self.negativePromptEdit, 1, 1)
+      self.mosaicDenoiseRow = QWidget()
+      denoise_layout = QHBoxLayout(self.mosaicDenoiseRow)
+      denoise_layout.setContentsMargins(0, 0, 0, 0)
+      denoise_layout.setSpacing(6)
+      denoise_layout.addWidget(self.mosaicDenoiseSpin)
+      denoise_layout.addStretch(1)
+      prompt_grid.addWidget(self.mosaicDenoiseLabel, 2, 0)
+      prompt_grid.addWidget(self.mosaicDenoiseRow, 2, 1)
 
     root.addLayout(prompt_grid)
 
@@ -156,12 +186,22 @@ class AnimaSettingsPanel(QGroupBox):
     self._configure_file_combo(self.controlnetCombo)
     self.controlnetCombo.currentIndexChanged.connect(self._on_file_combo_changed)
 
+    self.mosaicBlurLabel = QLabel()
+    self.mosaicBlurSpin = QDoubleSpinBox()
+    self.mosaicBlurSpin.setRange(0.0, ANIMA_MAX_MOSAIC_BLUR)
+    self.mosaicBlurSpin.setSingleStep(0.5)
+    self.mosaicBlurSpin.setDecimals(1)
+    self.mosaicBlurSpin.setSuffix(" px")
+    self.mosaicBlurSpin.setValue(ANIMA_DEFAULT_MOSAIC_BLUR)
+    self.mosaicBlurSpin.valueChanged.connect(self._emit_changed)
+
     if self._compact:
       rows = [
         (self.stepsLabel, self.stepsSpin),
         (self.cfgLabel, self.cfgSpin),
         (self.cfgSkipTailLabel, self.cfgSkipTailSpin),
         (self.strengthLabel, self.strengthSpin),
+        (self.mosaicBlurLabel, self.mosaicBlurSpin),
         (self.seedLabel, self.seedSpin),
         (self.maxSizeLabel, self.maxSizeCombo),
         (self.diffusionLabel, self.diffusionCombo),
@@ -197,7 +237,11 @@ class AnimaSettingsPanel(QGroupBox):
       adv_grid.addWidget(self.controlnetLabel, 3, 3)
       adv_grid.addWidget(self.controlnetCombo, 3, 4, 1, 2)
 
+      adv_grid.addWidget(self.mosaicBlurLabel, 4, 0)
+      adv_grid.addWidget(self.mosaicBlurSpin, 4, 1)
+
     root.addWidget(self.advancedContainer)
+    self.set_mosaic_mode(False)
 
   def retranslate_ui(self) -> None:
     self.setTitle(t("anima.settings_group"))
@@ -217,12 +261,30 @@ class AnimaSettingsPanel(QGroupBox):
     self.negativePromptEdit.setPlaceholderText(t("anima.negative_prompt_placeholder"))
     self.negativePromptEdit.setToolTip(t("anima.negative_prompt_tooltip"))
 
+    self.mosaicDenoiseLabel.setText(
+      t(
+        "anima.mosaic_denoise_label_compact"
+        if self._compact
+        else "anima.mosaic_denoise_label"
+      )
+    )
+    self.mosaicDenoiseSpin.setToolTip(t("anima.mosaic_denoise_tooltip"))
+
     self.advancedToggle.setText(t("anima.advanced_toggle"))
     self.stepsLabel.setText(t("anima.steps_label"))
     self.cfgLabel.setText(t("anima.cfg_label"))
     self.strengthLabel.setText(
       t("anima.lllite_label_compact" if self._compact else "anima.lllite_label")
     )
+    self.mosaicBlurLabel.setText(
+      t(
+        "anima.mosaic_blur_label_compact"
+        if self._compact
+        else "anima.mosaic_blur_label"
+      )
+    )
+    self.mosaicBlurSpin.setSpecialValueText(t("anima.mosaic_blur_auto"))
+    self.mosaicBlurSpin.setToolTip(t("anima.mosaic_blur_tooltip"))
     self.seedLabel.setText(t("anima.seed_label"))
     self.seedSpin.setSpecialValueText(t("anima.seed_random"))
     self.maxSizeLabel.setText(t("anima.max_size_label"))
@@ -305,6 +367,14 @@ class AnimaSettingsPanel(QGroupBox):
       if idx >= 0:
         combo.setCurrentIndex(idx)
 
+  def set_mosaic_mode(self, is_mosaic: bool) -> None:
+    self._is_mosaic = bool(is_mosaic)
+    self.mosaicDenoiseRow.setVisible(self._is_mosaic)
+    if not self._compact:
+      self.mosaicDenoiseLabel.setVisible(self._is_mosaic)
+    self.mosaicBlurLabel.setVisible(self._is_mosaic)
+    self.mosaicBlurSpin.setVisible(self._is_mosaic)
+
   def get_settings(self) -> dict:
     diff_file = self.diffusionCombo.currentData() or ""
     ctrl_file = self.controlnetCombo.currentData() or ""
@@ -319,6 +389,8 @@ class AnimaSettingsPanel(QGroupBox):
       use_fp8_storage=self.fp8Checkbox.isChecked(),
       cache_prompt_embeds=self.cachePromptCheckbox.isChecked(),
       cfg_skip_tail=self.cfgSkipTailSpin.value() / 100.0,
+      mosaic_denoise=self.mosaicDenoiseSpin.value(),
+      mosaic_blur=self.mosaicBlurSpin.value(),
       diffusion_file=diff_file,
       controlnet_file=ctrl_file,
     ).to_dict()
@@ -338,6 +410,8 @@ class AnimaSettingsPanel(QGroupBox):
       self.fp8Checkbox.setChecked(bool(settings.use_fp8_storage))
       self.cachePromptCheckbox.setChecked(bool(settings.cache_prompt_embeds))
       self.cfgSkipTailSpin.setValue(round(settings.cfg_skip_tail * 100))
+      self.mosaicDenoiseSpin.setValue(settings.mosaic_denoise)
+      self.mosaicBlurSpin.setValue(settings.mosaic_blur)
       idx = self.maxSizeCombo.findText(str(settings.max_size))
       if idx >= 0:
         self.maxSizeCombo.setCurrentIndex(idx)

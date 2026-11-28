@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import importlib.util
+import itertools
 import random
 import sys
 from collections import OrderedDict
@@ -20,7 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from anima_lllite import ControlNetLLLiteDiT
 from i18n import t as tr
@@ -41,6 +42,11 @@ ANIMA_DEFAULT_SEED = -1
 ANIMA_DEFAULT_CACHE_PROMPT = False
 ANIMA_DEFAULT_CFG_SKIP_TAIL = 0.0
 ANIMA_MAX_CFG_SKIP_TAIL = 0.3
+ANIMA_DEFAULT_MOSAIC_DENOISE = 0.75
+ANIMA_MIN_MOSAIC_DENOISE = 0.1
+ANIMA_MAX_MOSAIC_DENOISE = 1.0
+ANIMA_DEFAULT_MOSAIC_BLUR = 0.0
+ANIMA_MAX_MOSAIC_BLUR = 32.0
 ANIMA_PROMPT_CACHE_MAX_ENTRIES = 8
 # Threshold (GiB) below which block-level CPU offloading is automatically enabled.
 ANIMA_BLOCK_OFFLOAD_VRAM_GIB = 10.5
@@ -72,6 +78,8 @@ class AnimaSettings:
   use_fp8_storage: bool | None = None
   cache_prompt_embeds: bool = ANIMA_DEFAULT_CACHE_PROMPT
   cfg_skip_tail: float = ANIMA_DEFAULT_CFG_SKIP_TAIL
+  mosaic_denoise: float = ANIMA_DEFAULT_MOSAIC_DENOISE
+  mosaic_blur: float = ANIMA_DEFAULT_MOSAIC_BLUR
   diffusion_file: str = ""
   controlnet_file: str = ""
 
@@ -88,6 +96,11 @@ class AnimaSettings:
       else bool(self.use_fp8_storage)
     )
     cfg_skip_tail = max(0.0, min(ANIMA_MAX_CFG_SKIP_TAIL, float(self.cfg_skip_tail)))
+    mosaic_denoise = max(
+      ANIMA_MIN_MOSAIC_DENOISE,
+      min(ANIMA_MAX_MOSAIC_DENOISE, float(self.mosaic_denoise)),
+    )
+    mosaic_blur = max(0.0, min(ANIMA_MAX_MOSAIC_BLUR, float(self.mosaic_blur)))
     return AnimaSettings(
       positive_prompt=str(self.positive_prompt or ""),
       negative_prompt=str(self.negative_prompt or ""),
@@ -99,6 +112,8 @@ class AnimaSettings:
       use_fp8_storage=use_fp8,
       cache_prompt_embeds=bool(self.cache_prompt_embeds),
       cfg_skip_tail=cfg_skip_tail,
+      mosaic_denoise=mosaic_denoise,
+      mosaic_blur=mosaic_blur,
       diffusion_file=str(self.diffusion_file or ""),
       controlnet_file=str(self.controlnet_file or ""),
     )
@@ -116,6 +131,8 @@ class AnimaSettings:
       "use_fp8_storage": bool(s.use_fp8_storage),
       "cache_prompt_embeds": bool(s.cache_prompt_embeds),
       "cfg_skip_tail": float(s.cfg_skip_tail),
+      "mosaic_denoise": float(s.mosaic_denoise),
+      "mosaic_blur": float(s.mosaic_blur),
       "diffusion_file": s.diffusion_file,
       "controlnet_file": s.controlnet_file,
     }
@@ -135,6 +152,8 @@ class AnimaSettings:
       use_fp8_storage=data.get("use_fp8_storage", None),
       cache_prompt_embeds=data.get("cache_prompt_embeds", ANIMA_DEFAULT_CACHE_PROMPT),
       cfg_skip_tail=data.get("cfg_skip_tail", ANIMA_DEFAULT_CFG_SKIP_TAIL),
+      mosaic_denoise=data.get("mosaic_denoise", ANIMA_DEFAULT_MOSAIC_DENOISE),
+      mosaic_blur=data.get("mosaic_blur", ANIMA_DEFAULT_MOSAIC_BLUR),
       diffusion_file=data.get("diffusion_file", ""),
       controlnet_file=data.get("controlnet_file", ""),
     ).normalized()
@@ -515,6 +534,104 @@ def _fill_masked_pixels_for_vae(rgb_uint8: np.ndarray, mask: np.ndarray) -> np.n
   return np.rint(filled.clip(0.0, 255.0)).astype(np.uint8)
 
 
+def _estimate_mosaic_blur_radius(rgb_uint8: np.ndarray, mask: np.ndarray) -> float:
+  """Estimate a Gaussian blur radius that erases mosaic grid edges inside ``mask``."""
+  if not mask.any():
+    return 4.0
+
+  ys, xs = np.nonzero(mask)
+  y0, y1 = int(ys.min()), int(ys.max()) + 1
+  x0, x1 = int(xs.min()), int(xs.max()) + 1
+  sub_img = rgb_uint8[y0:y1, x0:x1].astype(np.float32)
+  sub_mask = mask[y0:y1, x0:x1]
+  sub_h, sub_w = sub_mask.shape
+  fallback = float(max(3.0, min(8.0, min(sub_h, sub_w) * 0.06)))
+
+  dx = (
+    np.abs(sub_img[:, 1:] - sub_img[:, :-1]).mean(axis=-1)
+    if sub_w > 1
+    else np.empty((sub_h, 0), dtype=np.float32)
+  )
+  valid_x = (
+    sub_mask[:, 1:] & sub_mask[:, :-1]
+    if sub_w > 1
+    else np.zeros((sub_h, 0), dtype=bool)
+  )
+  dy = (
+    np.abs(sub_img[1:, :] - sub_img[:-1, :]).mean(axis=-1)
+    if sub_h > 1
+    else np.empty((0, sub_w), dtype=np.float32)
+  )
+  valid_y = (
+    sub_mask[1:, :] & sub_mask[:-1, :]
+    if sub_h > 1
+    else np.zeros((0, sub_w), dtype=bool)
+  )
+
+  diff_parts = []
+  if valid_x.any():
+    diff_parts.append(dx[valid_x])
+  if valid_y.any():
+    diff_parts.append(dy[valid_y])
+  if not diff_parts:
+    return fallback
+
+  all_diffs = np.concatenate(diff_parts)
+  # Only ~1/B pixels sit on block boundaries (e.g. 6% for 16px blocks), so derive the
+  # edge threshold from non-trivial transitions rather than an overall 90th percentile.
+  nonzero_diffs = all_diffs[all_diffs >= 2.0]
+  if nonzero_diffs.size < 4:
+    return fallback
+  edge_thresh = max(3.0, float(np.percentile(nonzero_diffs, 90)) * 0.35)
+
+  gaps: list[int] = []
+
+  def _collect_gaps(diff_2d: np.ndarray, valid_2d: np.ndarray) -> None:
+    edges = valid_2d & (diff_2d >= edge_thresh)
+    for line_idx in range(edges.shape[0]):
+      edge_pos = np.flatnonzero(edges[line_idx])
+      if edge_pos.size < 2:
+        continue
+      valid_line = valid_2d[line_idx]
+      for prev_pos, next_pos in itertools.pairwise(edge_pos):
+        gap = int(next_pos - prev_pos)
+        if 2 <= gap <= 64 and bool(valid_line[prev_pos : next_pos + 1].all()):
+          gaps.append(gap)
+
+  if valid_x.any():
+    _collect_gaps(dx, valid_x)
+  if valid_y.any():
+    _collect_gaps(dy.T, valid_y.T)
+
+  if len(gaps) < 4:
+    return fallback
+
+  # 35th percentile recovers single-cell spacing even when neighboring cells share a color.
+  block_size = float(np.percentile(np.asarray(gaps, dtype=np.float32), 35))
+  return float(max(2.0, min(16.0, block_size * 0.55)))
+
+
+def _smooth_mosaic_for_vae(
+  rgb_uint8: np.ndarray, mask: np.ndarray, *, blur_radius: float = 0.0
+) -> np.ndarray:
+  """Smooth mosaic pixels inside ``mask`` while keeping unmasked pixels intact."""
+  if not mask.any():
+    return rgb_uint8.copy()
+
+  radius = (
+    float(blur_radius)
+    if blur_radius > 0.0
+    else _estimate_mosaic_blur_radius(rgb_uint8, mask)
+  )
+  blurred = np.asarray(
+    Image.fromarray(rgb_uint8).filter(ImageFilter.GaussianBlur(radius=radius)),
+    dtype=np.uint8,
+  )
+  out = rgb_uint8.copy()
+  out[mask] = blurred[mask]
+  return out
+
+
 def _cfg_active_steps(total_steps: int, cfg_skip_tail: float) -> int:
   """Return how many leading denoising steps keep CFG active before switching to CFG=1.0."""
   if total_steps <= 1 or cfg_skip_tail <= 0.0:
@@ -856,6 +973,7 @@ class AnimaInpainter:
     pos_embeds: torch.Tensor,
     neg_embeds: torch.Tensor | None,
     seed: int,
+    is_mosaic: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     step_callback: Callable[[int, int, str], None] | None = None,
   ) -> np.ndarray:
@@ -865,7 +983,7 @@ class AnimaInpainter:
         f"Anima crop dimensions must be divisible by 16, got {width}x{height}."
       )
 
-    # 1. Build 4ch LLLite conditioning tensor & VAE-encoded known-region latents
+    # 1. Build 4ch LLLite conditioning tensor & VAE-encoded image/hint latents
     self._check_cancel(cancel_check)
     if step_callback:
       step_callback(0, self.settings.steps, tr("anima.progress_encoding_image"))
@@ -877,7 +995,12 @@ class AnimaInpainter:
     )
     mask01 = torch.from_numpy(missing_mask.astype(np.float32)).unsqueeze(0).unsqueeze(0)
 
-    vae_rgb_uint8 = _fill_masked_pixels_for_vae(rgb_uint8, missing_mask)
+    if is_mosaic:
+      vae_rgb_uint8 = _smooth_mosaic_for_vae(
+        rgb_uint8, missing_mask, blur_radius=self.settings.mosaic_blur
+      )
+    else:
+      vae_rgb_uint8 = _fill_masked_pixels_for_vae(rgb_uint8, missing_mask)
     vae_rgb_pm1 = (
       torch.from_numpy(vae_rgb_uint8.astype(np.float32) / 127.5 - 1.0)
       .permute(2, 0, 1)
@@ -899,9 +1022,10 @@ class AnimaInpainter:
       offload_trunk_to_cpu=True,
     )
 
-    # 2. Pure-noise initialization (Denoise = 1.0) + Rectified Flow schedule
+    # 2. Noise initialization + Rectified Flow schedule (partial denoise in mosaic mode)
     steps = self.settings.steps
-    sigmas = np.linspace(1.0, 1.0 / steps, steps)
+    denoise = float(self.settings.mosaic_denoise) if is_mosaic else 1.0
+    sigmas = np.linspace(denoise, denoise / steps, steps)
     self.scheduler.set_timesteps(sigmas=sigmas, device=self.device)
     self.scheduler.set_begin_index(0)
     timesteps = self.scheduler.timesteps
@@ -913,7 +1037,11 @@ class AnimaInpainter:
       device=self.device,
       dtype=torch.float32,
     )
-    latents = noise.clone()
+    if is_mosaic and denoise < 1.0:
+      init_sigma = self.scheduler.sigmas[0].to(device=self.device, dtype=torch.float32)
+      latents = init_sigma * noise + (1.0 - init_sigma) * image_latents
+    else:
+      latents = noise.clone()
     padding_mask = torch.zeros(
       (1, 1, height, width), device=self.device, dtype=self.dtype
     )
@@ -1013,8 +1141,6 @@ class AnimaInpainter:
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
   ) -> list[np.ndarray]:
-    if is_mosaic:
-      raise ValueError("Anima is only supported in bar mode.")
     if not boxes:
       return []
 
@@ -1045,7 +1171,7 @@ class AnimaInpainter:
       left, top, right, bottom = box
       width, height = right - left, bottom - top
       crop_rgb, crop_missing, unpadded_slice = prepare_anima_crop(
-        ori, marked, box, max_size=self.settings.max_size
+        ori, marked, box, max_size=self.settings.max_size, is_mosaic=is_mosaic
       )
 
       def _on_step(
@@ -1072,6 +1198,7 @@ class AnimaInpainter:
         pos_embeds=pos_embeds,
         neg_embeds=neg_embeds,
         seed=base_seed + crop_idx * 997,
+        is_mosaic=is_mosaic,
         cancel_check=cancel_check,
         step_callback=_on_step,
       )

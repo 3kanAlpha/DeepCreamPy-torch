@@ -1287,25 +1287,25 @@ class MaskEditorWindow(QWidget):
     return available
 
   def _refresh_anima_availability(self, is_mosaic: bool | None = None) -> bool:
-    if is_mosaic is None:
-      is_mosaic = self.mosaicRadio.isChecked()
     available, reason = anima_availability()
-    self.animaRadio.setEnabled(available and not is_mosaic)
+    self.animaRadio.setEnabled(available)
     self.animaRadio.setToolTip(anima_radio_tooltip(available, reason))
-    if (is_mosaic or not available) and self.animaRadio.isChecked():
+    if not available and self.animaRadio.isChecked():
       self.pepsiRadio.setChecked(True)
     return available
 
   def _update_model_specific_controls(self):
     is_pepsi = self.pepsiRadio.isChecked()
     is_anima = self.animaRadio.isChecked() and self.animaRadio.isEnabled()
+    is_mosaic = self.mosaicRadio.isChecked()
     self.ttaCheckbox.setEnabled(is_pepsi)
+    self.animaSettingsPanel.set_mosaic_mode(is_mosaic)
     self.animaSettingsPanel.setVisible(is_anima)
     self.animaSettingsPanel.setEnabled(is_anima)
 
   def get_decensor_settings(self) -> dict:
     is_mosaic = self.mosaicRadio.isChecked()
-    if not is_mosaic and self.animaRadio.isEnabled() and self.animaRadio.isChecked():
+    if self.animaRadio.isEnabled() and self.animaRadio.isChecked():
       model_name = "anima"
     elif not is_mosaic and self.lamaRadio.isEnabled() and self.lamaRadio.isChecked():
       model_name = "lama"
@@ -1335,7 +1335,7 @@ class MaskEditorWindow(QWidget):
       anima_ok = self._refresh_anima_availability(is_mosaic=is_mosaic)
       if (is_mosaic or not lama_ok) and model_name == "lama":
         model_name = "pepsi"
-      if (is_mosaic or not anima_ok) and model_name == "anima":
+      if not anima_ok and model_name == "anima":
         model_name = "pepsi"
       self.pepsiRadio.setChecked(model_name == "pepsi")
       self.lamaRadio.setChecked(model_name == "lama")

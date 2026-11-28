@@ -40,7 +40,7 @@ from model import (
 )
 from signals import Signals
 
-APP_VERSION = "3.4.1-Unofficial"
+APP_VERSION = "3.4.2-Unofficial"
 
 
 class MainWindow(QWidget):
@@ -403,12 +403,10 @@ class MainWindow(QWidget):
     return available
 
   def _refresh_anima_availability(self, is_mosaic=None):
-    if is_mosaic is None:
-      is_mosaic = self.mosaicButton.isChecked()
     available, reason = anima_availability()
-    self.animaModelButton.setEnabled(available and not is_mosaic)
+    self.animaModelButton.setEnabled(available)
     self.animaModelButton.setToolTip(anima_radio_tooltip(available, reason))
-    if (is_mosaic or not available) and self.animaModelButton.isChecked():
+    if not available and self.animaModelButton.isChecked():
       self.pepsiModelButton.setChecked(True)
     return available
 
@@ -421,7 +419,9 @@ class MainWindow(QWidget):
   def _update_model_specific_controls(self):
     is_pepsi = self.pepsiModelButton.isChecked()
     is_anima = self.animaModelButton.isChecked() and self.animaModelButton.isEnabled()
+    is_mosaic = self.mosaicButton.isChecked()
     self.ttaCheckbox.setEnabled(is_pepsi)
+    self.animaSettingsPanel.set_mosaic_mode(is_mosaic)
     self.animaSettingsPanel.setVisible(is_anima)
     self.animaSettingsPanel.setEnabled(is_anima)
 
@@ -437,11 +437,7 @@ class MainWindow(QWidget):
 
   def get_decensor_settings(self):
     is_mosaic = self.mosaicButton.isChecked()
-    if (
-      not is_mosaic
-      and self.animaModelButton.isEnabled()
-      and self.animaModelButton.isChecked()
-    ):
+    if self.animaModelButton.isEnabled() and self.animaModelButton.isChecked():
       model_name = "anima"
     elif (
       not is_mosaic
@@ -483,7 +479,7 @@ class MainWindow(QWidget):
       lama_ok, anima_ok = self._refresh_model_availability(is_mosaic=is_mosaic)
       if (is_mosaic or not lama_ok) and model_name == "lama":
         model_name = "pepsi"
-      if (is_mosaic or not anima_ok) and model_name == "anima":
+      if not anima_ok and model_name == "anima":
         model_name = "pepsi"
       self.pepsiModelButton.setChecked(model_name == "pepsi")
       self.lamaModelButton.setChecked(model_name == "lama")

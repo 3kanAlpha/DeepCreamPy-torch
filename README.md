@@ -44,9 +44,9 @@ uv run --locked --with tensorflow==2.21.0 python src/convert_models.py
 
 このコマンドで`models/bar/inpaint.pt`と`models/mosaic/inpaint.pt`が生成されます。変換元のモデルファイルも保持されます。（オリジナルが必要ない場合は削除しても問題ありません）
 
-### Anima (+ ControlNet-LLLite) を使用する場合（Bar モード・GPU 専用）
+### Anima (+ ControlNet-LLLite) を使用する場合（Bar / Mosaic モード対応・GPU 専用）
 
-CUDA対応のNVIDIA GPU（VRAM 8GB クラスの環境では **FP8 ストレージ量子化** が既定で有効になり、ブロック単位オフロードなしで高速動作します。詳細設定や `--no-anima-fp8` でオフにも切り替え可能）を使用している場合、Barモードの復元モデルとして **Anima (`Anima-Base` + 4chインペイント用 ControlNet-LLLite)** を選択できます。
+CUDA対応のNVIDIA GPU（VRAM 8GB クラスの環境では **FP8 ストレージ量子化** が既定で有効になり、ブロック単位オフロードなしで高速動作します。詳細設定や `--no-anima-fp8` でオフにも切り替え可能）を使用している場合、Bar / Mosaic 両モードの復元モデルとして **Anima (`Anima-Base` + 4chインペイント用 ControlNet-LLLite)** を選択できます。Mosaic モードでは、モザイク領域を平滑化した画像を初期潜在表現（ヒント）として部分デノイズで補完します。
 
 Animaのモデルウェイトは非商用ライセンスのため配布物には同梱されていません。[circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima) および [kohya-ss/Anima-LLLite](https://huggingface.co/kohya-ss/Anima-LLLite) 等からComfyUI互換の単体 `.safetensors` ファイルを入手し、以下の4フォルダへ配置してください（ファイル名のリネームは不要です）。
 
@@ -59,7 +59,7 @@ Animaのモデルウェイトは非商用ライセンスのため配布物には
 
 * 推論に必要なトークナイザ定義は `assets/anima_tokenizers/` に同梱されているため、ウェイト配置後は完全オフラインで動作します。
 * `diffusion/` や `controlnet/` に複数の `.safetensors` を配置した場合は、GUIの「Anima Settings → Advanced Settings」内のドロップダウンから切り替えられます。
-* 補助プロンプト・VRAM対策・詳細パラメータについては [モデル解説（日本語）](docs/MODELS.ja.md#anima-モデル--4ch-インペイント-controlnet-llliteバーモードgpu-専用) を参照してください。
+* 補助プロンプト・VRAM対策・詳細パラメータについては [モデル解説（日本語）](docs/MODELS.ja.md#anima-モデル--4ch-インペイント-controlnet-llliteバーモザイク両モード対応gpu-専用) を参照してください。
 
 ## ツールの起動
 

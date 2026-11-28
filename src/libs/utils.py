@@ -437,7 +437,9 @@ def group_anima_regions(
   return [(box, pix) for box, pix in clusters]
 
 
-def prepare_anima_crop(image, marked, box, *, min_size=512, max_size=1024, multiple=16):
+def prepare_anima_crop(
+  image, marked, box, *, min_size=512, max_size=1024, multiple=16, is_mosaic=False
+):
   """Prepare a ``uint8`` RGB crop and boolean mask aligned to ``multiple`` for Anima.
 
   Preserves aspect ratio, keeps long side within ``[min_size, max_size]`` (subject to
@@ -473,6 +475,14 @@ def prepare_anima_crop(image, marked, box, *, min_size=512, max_size=1024, multi
     missing = np.asarray(mask_f) > 0
     rgb = np.asarray(
       cropped.resize(resized, Image.Resampling.BOX), dtype=np.uint8
+    ).copy()
+  elif is_mosaic:
+    # Original mosaic crops contain real pixels everywhere (no green mask), so bilinear
+    # resampling keeps both unmasked areas and mosaic hints smooth without aliasing.
+    mask_u = Image.fromarray(crop_mask).resize(resized, Image.Resampling.NEAREST)
+    missing = np.asarray(mask_u)
+    rgb = np.asarray(
+      cropped.resize(resized, Image.Resampling.BILINEAR), dtype=np.uint8
     ).copy()
   else:
     mask_u = Image.fromarray(crop_mask).resize(resized, Image.Resampling.NEAREST)

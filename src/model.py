@@ -12,10 +12,15 @@ from anima import (
   ANIMA_DEFAULT_CFG_SKIP_TAIL as ANIMA_DEFAULT_CFG_SKIP_TAIL,
   ANIMA_DEFAULT_LLLITE_STRENGTH as ANIMA_DEFAULT_LLLITE_STRENGTH,
   ANIMA_DEFAULT_MAX_SIZE as ANIMA_DEFAULT_MAX_SIZE,
+  ANIMA_DEFAULT_MOSAIC_BLUR as ANIMA_DEFAULT_MOSAIC_BLUR,
+  ANIMA_DEFAULT_MOSAIC_DENOISE as ANIMA_DEFAULT_MOSAIC_DENOISE,
   ANIMA_DEFAULT_NEGATIVE_PROMPT as ANIMA_DEFAULT_NEGATIVE_PROMPT,
   ANIMA_DEFAULT_SEED as ANIMA_DEFAULT_SEED,
   ANIMA_DEFAULT_STEPS as ANIMA_DEFAULT_STEPS,
   ANIMA_MAX_CFG_SKIP_TAIL as ANIMA_MAX_CFG_SKIP_TAIL,
+  ANIMA_MAX_MOSAIC_BLUR as ANIMA_MAX_MOSAIC_BLUR,
+  ANIMA_MAX_MOSAIC_DENOISE as ANIMA_MAX_MOSAIC_DENOISE,
+  ANIMA_MIN_MOSAIC_DENOISE as ANIMA_MIN_MOSAIC_DENOISE,
   ANIMA_SUBDIRS as ANIMA_SUBDIRS,
   AnimaCancelledError as AnimaCancelledError,
   AnimaInpainter as AnimaInpainter,
@@ -435,7 +440,5 @@ def create_inpainter(
       raise ValueError("LaMa is only supported in bar mode")
     return LamaInpainter(weights_path=weights_path)
   if model_name == "anima":
-    if is_mosaic:
-      raise ValueError("Anima is only supported in bar mode")
     return AnimaInpainter(settings=anima_settings)
   raise ValueError(f"Unsupported model: {model_name}")

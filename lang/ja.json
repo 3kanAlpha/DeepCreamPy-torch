@@ -13,7 +13,7 @@
     "model_group": "モデル",
     "model_pepsi": "PEPSI（標準）",
     "model_lama": "LaMa（海苔専用）",
-    "model_anima": "Anima（海苔専用、GPU必須）",
+    "model_anima": "Anima（GPU必須）",
     "use_tta": "TTA を使用（反転 + シフト）",
     "use_tta_tooltip": "左右反転と微小シフトの4パターンを平均化し、PEPSI の復元精度を高めます。",
     "variations_group": "生成バリエーション数",
@@ -45,6 +45,13 @@
     "negative_prompt_label_compact": "ネガティブ:",
     "negative_prompt_placeholder": "任意のネガティブプロンプト",
     "negative_prompt_tooltip": "編集可能なネガティブプロンプトです。空欄にするとネガティブ指定なしで実行します。",
+    "mosaic_denoise_label": "モザイク復元強度:",
+    "mosaic_denoise_label_compact": "復元強度:",
+    "mosaic_denoise_tooltip": "モザイクモード時の復元強度（0.10〜1.00）。低いほど元のモザイクの色・配置に忠実に補完し、1.00 で純ノイズ開始（モザイクヒントなし）になります。",
+    "mosaic_blur_label": "モザイクぼかし:",
+    "mosaic_blur_label_compact": "ぼかし:",
+    "mosaic_blur_auto": "自動 (0)",
+    "mosaic_blur_tooltip": "モザイクヒントのエンコード前にマスク内へ適用するガウシアンぼかし半径（px）。格子状のブロック境界を滑らかにします（0 = モザイク粒度から自動推定）。",
     "advanced_toggle": "詳細設定",
     "steps_label": "ステップ数:",
     "cfg_label": "CFG:",
@@ -77,7 +84,7 @@
     "anima_cuda_missing": "Anima には CUDA 対応の NVIDIA GPU が必要です（この環境では CUDA を利用できません）。",
     "anima_tokenizers_missing": "Anima のオフライン用トークナイザーが {path} に見つかりません。",
     "anima_weights_missing": "次のフォルダに Anima の .safetensors モデルファイルが不足しています: {folders}",
-    "anima_available": "Anima（Base + 4ch Inpaint LLLite）は黒塗り・白塗り（海苔）モードで利用可能です（GPU専用）。"
+    "anima_available": "Anima（Base + 4ch Inpaint LLLite）は海苔・モザイクの両モードで利用可能です（GPU専用）。"
   },
   "mask_editor": {
     "window_title": "DeepCreamPy - マスク作成＆修正除去",

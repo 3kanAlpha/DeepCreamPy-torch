@@ -73,6 +73,8 @@ class Decensor(QtCore.QThread):
       use_fp8_storage=args.anima_fp8,
       cache_prompt_embeds=args.anima_cache_prompt,
       cfg_skip_tail=args.anima_cfg_skip_tail,
+      mosaic_denoise=args.anima_mosaic_denoise,
+      mosaic_blur=args.anima_mosaic_blur,
       diffusion_file=args.anima_diffusion,
       controlnet_file=args.anima_controlnet,
     ).normalized()
@@ -405,7 +407,7 @@ class Decensor(QtCore.QThread):
       ori,
       marked,
       boxes,
-      is_mosaic=False,
+      is_mosaic=self.is_mosaic,
       regions=cluster_regions,
       seed=seed,
       cancel_check=self.is_cancelled,

@@ -21,6 +21,8 @@ import anima
 import config
 import model
 from anima import (
+  ANIMA_DEFAULT_MOSAIC_BLUR,
+  ANIMA_DEFAULT_MOSAIC_DENOISE,
   ANIMA_DEFAULT_NEGATIVE_PROMPT,
   ANIMA_DEFAULT_STEPS,
   ANIMA_SUBDIRS,
@@ -32,8 +34,10 @@ from anima import (
   _convert_anima_diffusion_state_dict,
   _convert_qwen3_state_dict,
   _ensure_cosmos_torchvision_shim,
+  _estimate_mosaic_blur_radius,
   _fill_masked_pixels_for_vae,
   _load_state_dict_with_dtype,
+  _smooth_mosaic_for_vae,
   anima_availability,
   anima_default_fp8_storage,
   anima_dependencies_available,
@@ -685,6 +689,176 @@ class AnimaPreprocessingAndConversionTests(unittest.TestCase):
       inst._denoise_crop(rgb, mask, pos_embeds=pos, neg_embeds=neg, seed=42)
       self.assertEqual(transformer_calls[0], 10)
 
+  def test_mosaic_blur_estimation_smoothing_and_crop_upscale(self):
+    # Synthetic 10x10 blocky mosaic inside a 64x64 masked region.
+    rng = np.random.default_rng(7)
+    arr = np.full((96, 96, 3), (180, 150, 130), dtype=np.uint8)
+    mask = np.zeros((96, 96), dtype=bool)
+    mask[16:80, 16:80] = True
+    block = 10
+    for by in range(16, 80, block):
+      for bx in range(16, 80, block):
+        color = rng.integers(20, 240, size=3, dtype=np.uint8)
+        arr[by : min(by + block, 80), bx : min(bx + block, 80)] = color
+
+    auto_radius = _estimate_mosaic_blur_radius(arr, mask)
+    self.assertGreaterEqual(auto_radius, 4.5)
+    self.assertLessEqual(auto_radius, 6.5)
+
+    # Coarser 16x16 mosaic produces a correspondingly larger auto blur radius.
+    coarse = np.full((128, 128, 3), (180, 150, 130), dtype=np.uint8)
+    coarse_mask = np.zeros((128, 128), dtype=bool)
+    coarse_mask[16:112, 16:112] = True
+    for by in range(16, 112, 16):
+      for bx in range(16, 112, 16):
+        color = rng.integers(20, 240, size=3, dtype=np.uint8)
+        coarse[by : min(by + 16, 112), bx : min(bx + 16, 112)] = color
+    coarse_radius = _estimate_mosaic_blur_radius(coarse, coarse_mask)
+    self.assertGreater(coarse_radius, auto_radius + 2.0)
+    self.assertLessEqual(coarse_radius, 10.5)
+
+    smoothed_auto = _smooth_mosaic_for_vae(arr, mask, blur_radius=0.0)
+    np.testing.assert_array_equal(smoothed_auto[~mask], arr[~mask])
+    # Smoothing reduces sharp horizontal jump variance inside the mosaic mask.
+    raw_dx = np.abs(
+      arr[16:80, 17:80].astype(np.float32) - arr[16:80, 16:79].astype(np.float32)
+    ).mean()
+    smooth_dx = np.abs(
+      smoothed_auto[16:80, 17:80].astype(np.float32)
+      - smoothed_auto[16:80, 16:79].astype(np.float32)
+    ).mean()
+    self.assertLess(smooth_dx, raw_dx * 0.5)
+
+    smoothed_manual = _smooth_mosaic_for_vae(arr, mask, blur_radius=2.0)
+    np.testing.assert_array_equal(smoothed_manual[~mask], arr[~mask])
+    self.assertFalse(np.array_equal(smoothed_manual[mask], arr[mask]))
+
+    # Uniform masked region falls back cleanly without errors.
+    flat = np.full((64, 64, 3), 120, dtype=np.uint8)
+    flat_mask = np.zeros((64, 64), dtype=bool)
+    flat_mask[16:48, 16:48] = True
+    self.assertGreaterEqual(_estimate_mosaic_blur_radius(flat, flat_mask), 2.0)
+
+    # Upscaling a small mosaic crop uses bilinear smoothing rather than sharp nearest blocks.
+    small = np.full((64, 64, 3), 100, dtype=np.uint8)
+    small[20:44, 20:32] = (20, 20, 20)
+    small[20:44, 32:44] = (220, 220, 220)
+    small_mask = np.zeros((64, 64), dtype=bool)
+    small_mask[20:44, 20:44] = True
+    rgb_up, miss_up, _ = prepare_anima_crop(
+      Image.fromarray(small),
+      small_mask,
+      (0, 0, 64, 64),
+      min_size=512,
+      max_size=1024,
+      is_mosaic=True,
+    )
+    inside_vals = rgb_up[miss_up][:, 0]
+    # Bilinear interpolation creates intermediate transition values between 20 and 220.
+    self.assertTrue(((inside_vals > 40) & (inside_vals < 200)).any())
+
+  @unittest.skipUnless(
+    anima_dependencies_available(), "Optional anima dependencies not installed"
+  )
+  def test_mosaic_partial_denoise_runs_full_steps_and_blends_hint_latents(self):
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    recorded_inputs = []
+    encoded_vae_inputs = []
+
+    class RecordingTransformer:
+      def to(self, *_args, **_kwargs):
+        return self
+
+      def __call__(self, hidden_states, timestep=None, **_kwargs):
+        recorded_inputs.append((hidden_states.detach().clone(), float(timestep.item())))
+        return (torch.zeros_like(hidden_states),)
+
+    class StubLLLite:
+      class _Mods:
+        def to(self, *_args, **_kwargs):
+          return self
+
+      lllite_modules = _Mods()
+
+      def set_multiplier(self, _m):
+        pass
+
+      def encode_conditioning(self, *_args, **_kwargs):
+        pass
+
+      def apply_to(self):
+        pass
+
+      def restore(self):
+        pass
+
+      def offload_modules_to_cpu(self):
+        pass
+
+    inst = AnimaInpainter.__new__(AnimaInpainter)
+    inst.device = torch.device("cpu")
+    inst.dtype = torch.float32
+    inst.use_block_offload = True
+    inst.settings = AnimaSettings(
+      steps=6, cfg_scale=1.0, mosaic_denoise=0.75, mosaic_blur=2.0
+    ).normalized()
+    inst.transformer = RecordingTransformer()
+    inst.lllite = StubLLLite()
+    inst.scheduler = FlowMatchEulerDiscreteScheduler(
+      num_train_timesteps=1000, shift=3.0, use_dynamic_shifting=False
+    )
+
+    hint_latent_val = 5.0
+
+    def _fake_encode(x):
+      encoded_vae_inputs.append(x.detach().clone())
+      return torch.full((1, 4, 1, 2, 2), hint_latent_val, dtype=torch.float32)
+
+    inst._encode_image_latents = _fake_encode
+    inst._decode_latents = lambda _z: np.zeros((16, 16, 3), dtype=np.float32)
+
+    rgb = np.full((16, 16, 3), 120, dtype=np.uint8)
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[4:12, 4:12] = True
+    rgb[4:12, 4:8] = (20, 20, 20)
+    rgb[4:12, 8:12] = (220, 220, 220)
+    pos = torch.zeros((1, 4, 8))
+
+    with patch.object(torch.cuda, "empty_cache", lambda: None):
+      # Partial denoise (0.75): executes full 6 steps, starts at shifted sigma < 1.0,
+      # and mixes hint_latents into initial latents.
+      inst._denoise_crop(
+        rgb, mask, pos_embeds=pos, neg_embeds=None, seed=42, is_mosaic=True
+      )
+      self.assertEqual(len(recorded_inputs), 6)
+      first_latent_mosaic, first_t_mosaic = recorded_inputs[0]
+      self.assertAlmostEqual(first_t_mosaic, 0.9, places=3)
+
+      # Compare with pure-noise bar mode (same seed) -> initial latent differs by (1 - sigma_0) * hint.
+      recorded_inputs.clear()
+      inst._denoise_crop(
+        rgb, mask, pos_embeds=pos, neg_embeds=None, seed=42, is_mosaic=False
+      )
+      self.assertEqual(len(recorded_inputs), 6)
+      first_latent_bar, first_t_bar = recorded_inputs[0]
+      self.assertAlmostEqual(first_t_bar, 1.0, places=3)
+      expected_mosaic_init = 0.9 * first_latent_bar + 0.1 * hint_latent_val
+      self.assertTrue(
+        torch.allclose(first_latent_mosaic, expected_mosaic_init, atol=1e-4)
+      )
+
+      # VAE input in mosaic mode was blurred mosaic (still retains dark-vs-light contrast inside mask),
+      # whereas bar mode replaced masked pixels with uniform border color (120).
+      mosaic_vae_in = encoded_vae_inputs[0][0, 0]
+      bar_vae_in = encoded_vae_inputs[1][0, 0]
+      self.assertGreater(
+        float(mosaic_vae_in[4:12, 8:12].mean() - mosaic_vae_in[4:12, 4:8].mean()), 0.1
+      )
+      self.assertLess(
+        float(abs(bar_vae_in[4:12, 8:12].mean() - bar_vae_in[4:12, 4:8].mean())), 0.02
+      )
+
 
 class AnimaGuardsAndDecensorTests(unittest.TestCase):
   def _make_fake_anima_dir(self, root: Path):
@@ -724,8 +898,71 @@ class AnimaGuardsAndDecensorTests(unittest.TestCase):
         ok, _ = anima_availability(base_dir=root)
         self.assertTrue(ok)
 
-  def test_anima_rejected_in_mosaic_mode_and_without_cuda(self):
-    with self.assertRaisesRegex(ValueError, "bar mode"):
+  def test_anima_mosaic_cli_settings_and_cuda_guard(self):
+    # Settings normalization & defaults
+    defaults = AnimaSettings().normalized()
+    self.assertAlmostEqual(defaults.mosaic_denoise, ANIMA_DEFAULT_MOSAIC_DENOISE)
+    self.assertAlmostEqual(defaults.mosaic_blur, ANIMA_DEFAULT_MOSAIC_BLUR)
+    self.assertAlmostEqual(
+      AnimaSettings(mosaic_denoise=2.5).normalized().mosaic_denoise, 1.0
+    )
+    self.assertAlmostEqual(
+      AnimaSettings(mosaic_denoise=0.01).normalized().mosaic_denoise, 0.1
+    )
+    self.assertAlmostEqual(
+      AnimaSettings(mosaic_blur=-3.0).normalized().mosaic_blur, 0.0
+    )
+    self.assertAlmostEqual(
+      AnimaSettings(mosaic_blur=99.0).normalized().mosaic_blur, 32.0
+    )
+
+    # CLI accepts --model anima --is_mosaic true with mosaic flags
+    with (
+      patch.object(
+        sys,
+        "argv",
+        [
+          sys.argv[0],
+          "--model",
+          "anima",
+          "--is_mosaic",
+          "true",
+          "--anima-mosaic-denoise",
+          "0.7",
+          "--anima-mosaic-blur",
+          "6.5",
+        ],
+      ),
+      patch.object(config, "anima_dependencies_available", return_value=True),
+      patch.object(config, "anima_cuda_available", return_value=True),
+    ):
+      args = config.get_args(cli=True)
+      self.assertEqual(args.model, "anima")
+      self.assertTrue(args.is_mosaic)
+      self.assertAlmostEqual(args.anima_mosaic_denoise, 0.7)
+      self.assertAlmostEqual(args.anima_mosaic_blur, 6.5)
+
+    # Out-of-range mosaic flags are rejected
+    for bad_args in (
+      ["--anima-mosaic-denoise", "0.05"],
+      ["--anima-mosaic-denoise", "1.2"],
+      ["--anima-mosaic-blur", "-1.0"],
+      ["--anima-mosaic-blur", "40.0"],
+    ):
+      with (
+        patch.object(sys, "argv", [sys.argv[0], *bad_args]),
+        contextlib.redirect_stderr(io.StringIO()),
+        self.assertRaises(SystemExit) as ctx,
+      ):
+        config.get_args(cli=True)
+      self.assertEqual(ctx.exception.code, 2)
+
+    # CUDA is still required for Anima (both bar and mosaic)
+    with (
+      patch.object(anima, "anima_dependencies_available", return_value=True),
+      patch.object(anima, "anima_cuda_available", return_value=False),
+      self.assertRaisesRegex(RuntimeError, "CUDA"),
+    ):
       create_inpainter("anima", is_mosaic=True)
 
     with (
@@ -734,16 +971,6 @@ class AnimaGuardsAndDecensorTests(unittest.TestCase):
       self.assertRaisesRegex(RuntimeError, "CUDA"),
     ):
       AnimaInpainter()
-
-    with (
-      patch.object(
-        sys, "argv", [sys.argv[0], "--model", "anima", "--is_mosaic", "true"]
-      ),
-      contextlib.redirect_stderr(io.StringIO()),
-    ):
-      with self.assertRaises(SystemExit) as ctx:
-        config.get_args(cli=True)
-      self.assertEqual(ctx.exception.code, 2)
 
     with (
       patch.object(sys, "argv", [sys.argv[0], "--model", "anima"]),
@@ -786,7 +1013,9 @@ class AnimaGuardsAndDecensorTests(unittest.TestCase):
             "size": ori.size,
             "boxes": list(boxes),
             "seed": seed,
+            "is_mosaic": is_mosaic,
             "top_left_pixel": ori.getpixel((0, 0)),
+            "masked_pixel": ori.getpixel((25, 35)),
           }
         )
         if progress_callback:
@@ -872,6 +1101,25 @@ class AnimaGuardsAndDecensorTests(unittest.TestCase):
       self.assertTrue((in_dir / "img1.png").is_file())
       self.assertIs(decensor.model, cancel_stub)
 
+      # Mosaic mode forwards is_mosaic=True and original (non-green) mosaic pixels to Anima.
+      mosaic_arr = arr.copy()
+      mosaic_arr[30:40, 20:40] = (90, 70, 50)
+      mosaic_ori = Image.fromarray(mosaic_arr)
+      mosaic_colored = apply_mask_to_image(mosaic_ori, mask)
+      mosaic_stub = StubAnimaModel()
+      decensor.is_mosaic = True
+      decensor.variations = 1
+      decensor.model = mosaic_stub
+      decensor.loaded_config = decensor._current_model_config_key()
+      decensor.reset_cancel()
+      with contextlib.redirect_stdout(io.StringIO()):
+        mosaic_results, _ = decensor.decensor_single_image(
+          mosaic_ori, mosaic_colored, "anima_mosaic_test"
+        )
+      self.assertEqual(len(mosaic_results), 1)
+      self.assertTrue(mosaic_stub.calls[0]["is_mosaic"])
+      self.assertEqual(mosaic_stub.calls[0]["masked_pixel"], (90, 70, 50))
+
 
 class AnimaGuiTests(unittest.TestCase):
   @classmethod
@@ -955,12 +1203,55 @@ class AnimaGuiTests(unittest.TestCase):
       self.assertFalse(win.animaSettingsPanel.cachePromptCheckbox.isChecked())
       self.assertEqual(win.animaSettingsPanel.cfgSkipTailSpin.value(), 15)
 
-      # Switch to Mosaic -> Anima disabled, falls back to PEPSI
+      # Bar mode hides mosaic-only Anima controls.
+      self.assertTrue(win.animaSettingsPanel.mosaicDenoiseRow.isHidden())
+      self.assertTrue(win.animaSettingsPanel.mosaicBlurSpin.isHidden())
+      self.assertTrue(editor.animaSettingsPanel.mosaicDenoiseRow.isHidden())
+      self.assertTrue(editor.animaSettingsPanel.mosaicBlurSpin.isHidden())
+
+      # Switch to Mosaic -> Anima stays enabled & selected and reveals mosaic controls.
       win.mosaicButton.setChecked(True)
-      self.assertFalse(win.animaModelButton.isEnabled())
-      self.assertTrue(win.pepsiModelButton.isChecked())
-      self.assertFalse(editor.animaRadio.isEnabled())
-      self.assertTrue(editor.pepsiRadio.isChecked())
+      self.assertTrue(win.animaModelButton.isEnabled())
+      self.assertTrue(win.animaModelButton.isChecked())
+      self.assertTrue(editor.animaRadio.isEnabled())
+      self.assertTrue(editor.animaRadio.isChecked())
+      self.assertEqual(win.get_decensor_settings()["model_name"], "anima")
+      self.assertEqual(editor.get_decensor_settings()["model_name"], "anima")
+      self.assertFalse(win.animaSettingsPanel.mosaicDenoiseRow.isHidden())
+      self.assertFalse(win.animaSettingsPanel.mosaicBlurSpin.isHidden())
+      self.assertFalse(editor.animaSettingsPanel.mosaicDenoiseRow.isHidden())
+      self.assertFalse(editor.animaSettingsPanel.mosaicBlurSpin.isHidden())
+
+      # Mosaic Denoise & Blur sync bidirectionally between MainWindow and MaskEditor.
+      win.animaSettingsPanel.mosaicDenoiseSpin.setValue(0.65)
+      win.animaSettingsPanel.mosaicBlurSpin.setValue(5.5)
+      self.assertAlmostEqual(
+        editor.animaSettingsPanel.mosaicDenoiseSpin.value(), 0.65, places=2
+      )
+      self.assertAlmostEqual(
+        editor.animaSettingsPanel.mosaicBlurSpin.value(), 5.5, places=1
+      )
+
+      editor.animaSettingsPanel.mosaicDenoiseSpin.setValue(0.80)
+      editor.animaSettingsPanel.mosaicBlurSpin.setValue(0.0)
+      self.assertAlmostEqual(
+        win.animaSettingsPanel.mosaicDenoiseSpin.value(), 0.80, places=2
+      )
+      self.assertAlmostEqual(
+        win.animaSettingsPanel.mosaicBlurSpin.value(), 0.0, places=1
+      )
+      self.assertAlmostEqual(
+        win.get_decensor_settings()["anima_settings"]["mosaic_denoise"], 0.80, places=2
+      )
+      self.assertAlmostEqual(
+        win.get_decensor_settings()["anima_settings"]["mosaic_blur"], 0.0, places=1
+      )
+
+      # Switch back to Bar -> Anima stays selected and mosaic controls hide again.
+      win.barButton.setChecked(True)
+      self.assertTrue(win.animaModelButton.isChecked())
+      self.assertTrue(win.animaSettingsPanel.mosaicDenoiseRow.isHidden())
+      self.assertTrue(editor.animaSettingsPanel.mosaicDenoiseRow.isHidden())
 
       win.close()
 

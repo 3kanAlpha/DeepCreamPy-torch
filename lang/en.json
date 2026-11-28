@@ -13,7 +13,7 @@
     "model_group": "Model",
     "model_pepsi": "PEPSI (default)",
     "model_lama": "LaMa (Bar only)",
-    "model_anima": "Anima (Bar, GPU only)",
+    "model_anima": "Anima (GPU only)",
     "use_tta": "Use TTA (flip + shift)",
     "use_tta_tooltip": "Average 4 horizontal-flip and small-shift views for higher PEPSI accuracy.",
     "variations_group": "Number of Decensor Variations",
@@ -45,6 +45,13 @@
     "negative_prompt_label_compact": "Negative:",
     "negative_prompt_placeholder": "Optional negative prompt",
     "negative_prompt_tooltip": "Editable negative prompt. Clear to run without negative terms.",
+    "mosaic_denoise_label": "Mosaic Denoise:",
+    "mosaic_denoise_label_compact": "Denoise:",
+    "mosaic_denoise_tooltip": "Partial denoising strength in Mosaic mode (0.10-1.00). Lower values follow the mosaic's colors and layout more closely; 1.00 starts from pure noise without mosaic hints.",
+    "mosaic_blur_label": "Mosaic Blur:",
+    "mosaic_blur_label_compact": "Blur:",
+    "mosaic_blur_auto": "Auto (0)",
+    "mosaic_blur_tooltip": "Gaussian blur radius (px) applied inside the mosaic mask before encoding hints to suppress blocky grid edges (0 = auto-detect from mosaic block size).",
     "advanced_toggle": "Advanced Settings",
     "steps_label": "Steps:",
     "cfg_label": "CFG:",
@@ -77,7 +84,7 @@
     "anima_cuda_missing": "Anima requires a CUDA-capable NVIDIA GPU (CUDA is unavailable on this system).",
     "anima_tokenizers_missing": "Anima offline tokenizers not found under {path}.",
     "anima_weights_missing": "Anima .safetensors weights missing in: {folders}.",
-    "anima_available": "Anima (Base + 4ch Inpaint LLLite) is available in Bar censor mode (GPU only)."
+    "anima_available": "Anima (Base + 4ch Inpaint LLLite) is available in Bar and Mosaic modes (GPU only)."
   },
   "mask_editor": {
     "window_title": "DeepCreamPy - Mask & Decensor",
