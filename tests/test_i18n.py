@@ -233,10 +233,10 @@ class GuiLiveI18nTests(unittest.TestCase):
           win.languageCombo.setCurrentIndex(ja_idx)
 
           self.assertEqual(load_saved_language(settings_path), "ja")
-          self.assertEqual(win.censorTypeGroupBox.title(), "修正タイプ")
-          self.assertEqual(win.decensorButton.text(), "画像を修正除去")
+          self.assertEqual(win.censorTypeGroupBox.title(), "除去したい修正の種類")
+          self.assertEqual(win.decensorButton.text(), "画像の修正を除去")
           self.assertEqual(editor.openButton.text(), "画像を開く...")
-          self.assertEqual(editor.detectGroup.title(), "自動検出（バー）")
+          self.assertEqual(editor.detectGroup.title(), "海苔の自動検出")
           self.assertEqual(editor.variationCombo.itemText(0), "バリエーション #0")
           self.assertEqual(win.animaSettingsPanel.title(), "Anima 設定")
           self.assertEqual(editor.animaSettingsPanel.title(), "Anima 設定")
