@@ -14,8 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtCore import QPointF
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtWidgets import QApplication, QComboBox
 
 from decensor import Decensor
 from main import MainWindow
@@ -354,6 +354,69 @@ class MaskEditorGuiTests(unittest.TestCase):
       self.assertEqual(editor.get_decensor_settings()["model_name"], "pepsi")
 
       win.close()
+
+  def test_anima_advanced_toggle_keeps_sidebar_width_stable_with_long_filenames(self):
+    with patch("mask_editor.anima_availability", return_value=(True, "Anima ready")):
+      editor = MaskEditorWindow(
+        {"is_mosaic": False, "model_name": "anima", "use_tta": True, "variations": 1}
+      )
+      panel = editor.animaSettingsPanel
+      self.assertTrue(editor.animaRadio.isChecked())
+      scroll = editor.sidebarScroll
+      self.assertEqual(
+        scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+      )
+      self.assertEqual(
+        scroll.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+      )
+      for combo in (panel.diffusionCombo, panel.controlnetCombo):
+        self.assertEqual(
+          combo.sizeAdjustPolicy(),
+          QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon,
+        )
+
+      editor.show()
+      self.app.processEvents()
+      vp_width_collapsed = scroll.viewport().width()
+      scroll_width_collapsed = scroll.width()
+
+      # Expand advanced settings and record width with short filenames
+      panel.advancedToggle.setChecked(True)
+      self.app.processEvents()
+      self.assertTrue(panel.isVisible())
+      self.assertEqual(scroll.width(), scroll_width_collapsed)
+      self.assertEqual(scroll.viewport().width(), vp_width_collapsed)
+
+      panel._populate_combo(panel.diffusionCombo, [Path("short.safetensors")])
+      panel._populate_combo(panel.controlnetCombo, [Path("short_cn.safetensors")])
+      panel._update_file_combo_tooltips()
+      self.app.processEvents()
+      adv_min_short = panel.advancedContainer.minimumSizeHint().width()
+      panel_min_short = panel.minimumSizeHint().width()
+      container_w_short = scroll.widget().width()
+
+      # Very long checkpoint filenames must not widen the panel or sidebar
+      long_diff = "very-long-custom-anima-diffusion-checkpoint-name-v99.safetensors"
+      long_ctrl = "very-long-custom-anima-lllite-inpainting-controlnet-v99.safetensors"
+      panel._populate_combo(panel.diffusionCombo, [Path(long_diff)])
+      panel._populate_combo(panel.controlnetCombo, [Path(long_ctrl)])
+      panel._update_file_combo_tooltips()
+      self.app.processEvents()
+
+      self.assertTrue(panel.isVisible())
+      self.assertEqual(panel.advancedContainer.minimumSizeHint().width(), adv_min_short)
+      self.assertEqual(panel.minimumSizeHint().width(), panel_min_short)
+      self.assertEqual(scroll.widget().width(), container_w_short)
+      self.assertIn(long_diff, panel.diffusionCombo.toolTip())
+      self.assertIn(long_ctrl, panel.controlnetCombo.toolTip())
+
+      # Collapsing again preserves scroll & viewport width
+      panel.advancedToggle.setChecked(False)
+      self.app.processEvents()
+      self.assertEqual(scroll.width(), scroll_width_collapsed)
+      self.assertEqual(scroll.viewport().width(), vp_width_collapsed)
+
+      editor.close()
 
 
 if __name__ == "__main__":

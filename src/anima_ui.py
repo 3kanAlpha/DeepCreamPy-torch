@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
   QGroupBox,
   QLabel,
   QLineEdit,
+  QSizePolicy,
   QSpinBox,
   QToolButton,
   QVBoxLayout,
@@ -147,11 +148,13 @@ class AnimaSettingsPanel(QGroupBox):
 
     self.diffusionLabel = QLabel()
     self.diffusionCombo = QComboBox()
-    self.diffusionCombo.currentIndexChanged.connect(self._emit_changed)
+    self._configure_file_combo(self.diffusionCombo)
+    self.diffusionCombo.currentIndexChanged.connect(self._on_file_combo_changed)
 
     self.controlnetLabel = QLabel()
     self.controlnetCombo = QComboBox()
-    self.controlnetCombo.currentIndexChanged.connect(self._emit_changed)
+    self._configure_file_combo(self.controlnetCombo)
+    self.controlnetCombo.currentIndexChanged.connect(self._on_file_combo_changed)
 
     if self._compact:
       rows = [
@@ -167,6 +170,8 @@ class AnimaSettingsPanel(QGroupBox):
       for r, (label, widget) in enumerate(rows):
         adv_grid.addWidget(label, r, 0)
         adv_grid.addWidget(widget, r, 1)
+      adv_grid.setColumnStretch(0, 0)
+      adv_grid.setColumnStretch(1, 1)
       adv_grid.addWidget(self.fp8Checkbox, len(rows), 0, 1, 2)
       adv_grid.addWidget(self.cachePromptCheckbox, len(rows) + 1, 0, 1, 2)
     else:
@@ -230,13 +235,34 @@ class AnimaSettingsPanel(QGroupBox):
     self.cachePromptCheckbox.setToolTip(t("anima.cache_prompt_tooltip"))
 
     self.diffusionLabel.setText(t("anima.diffusion_label"))
-    self.diffusionCombo.setToolTip(t("anima.diffusion_tooltip"))
     self.controlnetLabel.setText(t("anima.controlnet_label"))
-    self.controlnetCombo.setToolTip(t("anima.controlnet_tooltip"))
 
     for combo in (self.diffusionCombo, self.controlnetCombo):
       if combo.count() == 1 and combo.itemData(0) == "":
         combo.setItemText(0, t("anima.none_found"))
+    self._update_file_combo_tooltips()
+
+  @staticmethod
+  def _configure_file_combo(combo: QComboBox) -> None:
+    combo.setSizeAdjustPolicy(
+      QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+    )
+    combo.setMinimumContentsLength(1)
+    combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+
+  def _update_file_combo_tooltips(self) -> None:
+    for combo, key in (
+      (self.diffusionCombo, "anima.diffusion_tooltip"),
+      (self.controlnetCombo, "anima.controlnet_tooltip"),
+    ):
+      base = t(key)
+      selected = combo.currentData() or ""
+      combo.setToolTip(f"{base}\n{selected}" if selected else base)
+
+  def _on_file_combo_changed(self, *_args) -> None:
+    self._update_file_combo_tooltips()
+    self._emit_changed()
 
   def _on_advanced_toggled(self, expanded: bool) -> None:
     self.advancedToggle.setArrowType(
@@ -253,6 +279,7 @@ class AnimaSettingsPanel(QGroupBox):
     try:
       self._populate_combo(self.diffusionCombo, list_anima_files("diffusion"))
       self._populate_combo(self.controlnetCombo, list_anima_files("controlnet"))
+      self._update_file_combo_tooltips()
     finally:
       self._syncing = False
 
@@ -263,9 +290,15 @@ class AnimaSettingsPanel(QGroupBox):
     if not files:
       combo.addItem(t("anima.none_found"), "")
       combo.setEnabled(False)
+      combo.view().setMinimumWidth(0)
       return
-    for path in files:
+    metrics = combo.fontMetrics()
+    max_text_width = 0
+    for idx, path in enumerate(files):
       combo.addItem(path.name, path.name)
+      combo.setItemData(idx, path.name, Qt.ItemDataRole.ToolTipRole)
+      max_text_width = max(max_text_width, metrics.horizontalAdvance(path.name))
+    combo.view().setMinimumWidth(max_text_width + 32)
     combo.setEnabled(len(files) > 1)
     if prev:
       idx = combo.findData(prev)

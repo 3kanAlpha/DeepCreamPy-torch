@@ -1028,13 +1028,19 @@ class MaskEditorWindow(QWidget):
     sidebar.addWidget(self.actionsGroup)
     sidebar.addStretch(1)
 
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setWidget(sidebar_container)
-    scroll.setFixedWidth(320)
-    scroll.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-    body.addWidget(scroll)
+    self.sidebarScroll = QScrollArea()
+    self.sidebarScroll.setWidgetResizable(True)
+    self.sidebarScroll.setFrameShape(QFrame.Shape.NoFrame)
+    self.sidebarScroll.setHorizontalScrollBarPolicy(
+      Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    )
+    self.sidebarScroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+    self.sidebarScroll.setWidget(sidebar_container)
+    self.sidebarScroll.setFixedWidth(320)
+    self.sidebarScroll.setSizePolicy(
+      QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+    )
+    body.addWidget(self.sidebarScroll)
 
     root.addLayout(body, 1)
 
