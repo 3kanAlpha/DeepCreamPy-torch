@@ -1,19 +1,24 @@
 """Interactive Mask & Decensor editor window for DeepCreamPy."""
 
+import math
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
+  QAbstractTextDocumentLayout,
   QColor,
   QImage,
   QKeySequence,
   QPainter,
+  QPalette,
   QPen,
   QPixmap,
   QShortcut,
+  QTextDocument,
+  QTextOption,
 )
 from PySide6.QtWidgets import (
   QApplication,
@@ -93,6 +98,69 @@ def _extract_dropped_image_path(mime_data) -> Path | None:
       if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
         return path
   return None
+
+
+class WrappingLabel(QLabel):
+  """QLabel that wraps long unbroken tokens (e.g. file paths) without widening layouts."""
+
+  def __init__(self, text: str = "", parent=None):
+    super().__init__(text, parent)
+    self.setWordWrap(True)
+    policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    policy.setHeightForWidth(True)
+    self.setSizePolicy(policy)
+
+  def _build_document(self, width: int) -> QTextDocument:
+    doc = QTextDocument()
+    doc.setDocumentMargin(0)
+    doc.setDefaultFont(self.font())
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    doc.setDefaultTextOption(option)
+    doc.setPlainText(self.text())
+    doc.setTextWidth(float(max(1, width)))
+    return doc
+
+  def hasHeightForWidth(self) -> bool:
+    return True
+
+  def heightForWidth(self, width: int) -> int:
+    margins = self.contentsMargins()
+    inner_w = max(1, width - margins.left() - margins.right())
+    doc_h = math.ceil(self._build_document(inner_w).size().height())
+    return max(self.fontMetrics().height(), doc_h) + margins.top() + margins.bottom()
+
+  def minimumSizeHint(self) -> QSize:
+    margins = self.contentsMargins()
+    return QSize(
+      0,
+      self.fontMetrics().height() + margins.top() + margins.bottom(),
+    )
+
+  def sizeHint(self) -> QSize:
+    w = self.width() if self.width() > 0 else 200
+    return QSize(0, self.heightForWidth(w))
+
+  def setText(self, text: str) -> None:
+    super().setText(text)
+    self.setToolTip(text)
+    self.updateGeometry()
+
+  def resizeEvent(self, event) -> None:
+    super().resizeEvent(event)
+    if event.oldSize().width() != event.size().width():
+      self.updateGeometry()
+
+  def paintEvent(self, event) -> None:
+    painter = QPainter(self)
+    rect = self.contentsRect()
+    doc = self._build_document(rect.width())
+    ctx = QAbstractTextDocumentLayout.PaintContext()
+    palette = QPalette(self.palette())
+    palette.setColor(QPalette.ColorRole.Text, palette.color(self.foregroundRole()))
+    ctx.palette = palette
+    painter.translate(rect.left(), rect.top())
+    doc.documentLayout().draw(painter, ctx)
 
 
 class MaskCanvas(QWidget):
@@ -1013,8 +1081,7 @@ class MaskEditorWindow(QWidget):
     self.progressBar.setValue(0)
     actions_layout.addWidget(self.progressBar)
 
-    self.statusLabel = QLabel()
-    self.statusLabel.setWordWrap(True)
+    self.statusLabel = WrappingLabel()
     actions_layout.addWidget(self.statusLabel)
 
     self.saveResultButton = QPushButton()

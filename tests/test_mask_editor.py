@@ -418,6 +418,39 @@ class MaskEditorGuiTests(unittest.TestCase):
 
       editor.close()
 
+  def test_long_filename_status_wraps_without_widening_sidebar(self):
+    editor = MaskEditorWindow(
+      {"is_mosaic": False, "model_name": "pepsi", "use_tta": True, "variations": 1}
+    )
+    editor.show()
+    self.app.processEvents()
+
+    scroll = editor.sidebarScroll
+    container_w_initial = scroll.widget().width()
+    container_min_initial = scroll.widget().minimumSizeHint().width()
+    status_w_initial = editor.statusLabel.width()
+    status_h_initial = editor.statusLabel.heightForWidth(status_w_initial)
+
+    long_stem = "piyo_hiyo222-" + "1234567890" * 8
+    img = Image.new("RGB", (64, 64), (120, 120, 120))
+    editor._set_loaded_image(img, long_stem, source_path=Path(f"in/{long_stem}.png"))
+    self.app.processEvents()
+    self.assertEqual(scroll.widget().width(), container_w_initial)
+    self.assertEqual(scroll.widget().minimumSizeHint().width(), container_min_initial)
+
+    long_saved = f"decensor_output\\{long_stem} 0.png"
+    editor.on_decensor_succeeded([img], [long_saved])
+    self.app.processEvents()
+    self.assertEqual(scroll.widget().width(), container_w_initial)
+    self.assertEqual(scroll.widget().minimumSizeHint().width(), container_min_initial)
+    self.assertIn(long_saved, editor.statusLabel.text())
+    self.assertEqual(editor.statusLabel.toolTip(), editor.statusLabel.text())
+    self.assertGreater(
+      editor.statusLabel.heightForWidth(status_w_initial), status_h_initial
+    )
+
+    editor.close()
+
 
 if __name__ == "__main__":
   unittest.main()
