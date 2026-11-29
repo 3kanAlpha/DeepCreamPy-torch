@@ -83,6 +83,11 @@ class BuildWindowsTests(unittest.TestCase):
         build_windows.main()
 
       self.assertEqual(len(pyinstaller_cmds), 1)
+      excluded_modules = {
+        pyinstaller_cmds[0][i + 1]
+        for i, arg in enumerate(pyinstaller_cmds[0])
+        if arg == "--exclude-module"
+      }
       add_data_args = [
         pyinstaller_cmds[0][i + 1]
         for i, arg in enumerate(pyinstaller_cmds[0])
@@ -106,7 +111,8 @@ class BuildWindowsTests(unittest.TestCase):
       self.assertTrue((bundle_dir / "models" / "lama").is_dir())
       self.assertFalse((bundle_dir / "models" / "lama" / "inpaint.pt").exists())
       self.assertFalse((bundle_dir / "models" / "anima").exists())
-      self.assertIn("--exclude-module", pyinstaller_cmds[0])
+      self.assertTrue(set(build_windows.COMMON_EXCLUDED_MODULES) <= excluded_modules)
+      self.assertTrue(set(build_windows.ANIMA_EXCLUDED_MODULES) <= excluded_modules)
       self.assertTrue((repo / "dist" / build_windows.ARCHIVE).is_file())
 
   def test_build_with_anima_bundles_tokenizers_and_excludes_anima_weights(self):
@@ -152,7 +158,15 @@ class BuildWindowsTests(unittest.TestCase):
         any(arg.endswith(":assets/anima_tokenizers/t5") for arg in add_data_args)
       )
       self.assertFalse(any("safetensors" in arg.lower() for arg in add_data_args))
-      self.assertNotIn("--exclude-module", pyinstaller_cmds[0])
+      excluded_modules = {
+        pyinstaller_cmds[0][i + 1]
+        for i, arg in enumerate(pyinstaller_cmds[0])
+        if arg == "--exclude-module"
+      }
+      self.assertTrue(set(build_windows.COMMON_EXCLUDED_MODULES) <= excluded_modules)
+      self.assertTrue(
+        set(build_windows.ANIMA_EXCLUDED_MODULES).isdisjoint(excluded_modules)
+      )
 
       bundle_dir = repo / "dist" / build_windows.NAME
       for sub in ("diffusion", "text_encoder", "vae", "controlnet"):
@@ -211,6 +225,107 @@ class BuildWindowsTests(unittest.TestCase):
       ).stdout.replace("\\", "/")
       self.assertIn(f"Path = {build_windows.NAME}/hello.txt", listing)
       self.assertIn(f"Path = {build_windows.NAME}/models/lama", listing)
+
+  def test_prune_torch_bundle_removes_unused_dlls_and_keeps_required_ones(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bundle = Path(tmp) / build_windows.NAME
+      bundle.mkdir()
+      self.assertEqual(build_windows.prune_torch_bundle(bundle), (0, 0))
+
+      torch_dir = bundle / "_internal" / "torch"
+      torch_lib = torch_dir / "lib"
+      torch_lib.mkdir(parents=True)
+
+      removed_dlls = (
+        "cusolverMg64_12.dll",
+        "curand64_10.dll",
+        "nvperf_host.dll",
+        "cufftw64_12.dll",
+        "cudnn_adv64_9.dll",
+        "nvJitLink_130_0.dll",
+      )
+      kept_dlls = (
+        "torch_cuda.dll",
+        "torch_cpu.dll",
+        "cublasLt64_13.dll",
+        "cufft64_12.dll",
+        "cudnn_engines_precompiled64_9.dll",
+        "cudnn_engines_runtime_compiled64_9.dll",
+      )
+      for name in removed_dlls:
+        (torch_lib / name).write_bytes(b"1234")
+      for name in kept_dlls:
+        (torch_lib / name).write_bytes(b"keep")
+
+      (torch_dir / "bin").mkdir()
+      (torch_dir / "bin" / "protoc.exe").write_bytes(b"123456")
+      (torch_dir / "include").mkdir()
+      (torch_dir / "include" / "torch.h").write_bytes(b"hdr")
+      (torch_dir / "onnx").mkdir()
+      (torch_dir / "onnx" / "__init__.py").write_bytes(b"onnx")
+      (torch_dir / "_inductor" / "fx_passes").mkdir(parents=True)
+      (torch_dir / "_inductor" / "fx_passes" / "pass.py").write_bytes(b"fx")
+      (torch_dir / "_inductor" / "codegen").mkdir(parents=True)
+      (torch_dir / "_inductor" / "codegen" / "keep.py").write_bytes(b"keep")
+      (torch_dir / "distributed" / "pipelining").mkdir(parents=True)
+      (torch_dir / "distributed" / "pipelining" / "pipe.py").write_bytes(b"pipe")
+      (torch_dir / "distributed" / "fsdp").mkdir(parents=True)
+      (torch_dir / "distributed" / "fsdp" / "keep.py").write_bytes(b"keep")
+
+      removed_files, removed_bytes = build_windows.prune_torch_bundle(bundle)
+      self.assertEqual(removed_files, 11)
+      self.assertEqual(removed_bytes, 6 * 4 + 6 + 3 + 4 + 2 + 4)
+
+      for name in removed_dlls:
+        self.assertFalse((torch_lib / name).exists())
+      for name in kept_dlls:
+        self.assertTrue((torch_lib / name).is_file())
+      self.assertFalse((torch_dir / "bin").exists())
+      self.assertFalse((torch_dir / "include").exists())
+      self.assertFalse((torch_dir / "onnx").exists())
+      self.assertFalse((torch_dir / "_inductor" / "fx_passes").exists())
+      self.assertTrue((torch_dir / "_inductor" / "codegen" / "keep.py").is_file())
+      self.assertFalse((torch_dir / "distributed" / "pipelining").exists())
+      self.assertTrue((torch_dir / "distributed" / "fsdp" / "keep.py").is_file())
+
+  def test_build_prunes_torch_bundle_before_archiving(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      repo = Path(tmp)
+      self._prepare_fake_repo(repo, include_lama_model=False)
+      seen_before_7z = {}
+
+      def fake_run(cmd, **kwargs):
+        if "-m" in cmd and "PyInstaller" in cmd:
+          stage = Path(cmd[cmd.index("--distpath") + 1])
+          bundle = stage / build_windows.NAME
+          torch_lib = bundle / "_internal" / "torch" / "lib"
+          torch_lib.mkdir(parents=True)
+          (bundle / f"{build_windows.NAME}.exe").write_bytes(b"exe")
+          (torch_lib / "cusolverMg64_12.dll").write_bytes(b"unused")
+          (torch_lib / "cudnn_adv64_9.dll").write_bytes(b"unused")
+          (torch_lib / "torch_cuda.dll").write_bytes(b"required")
+        else:
+          stage = Path(kwargs["cwd"])
+          torch_lib = stage / build_windows.NAME / "_internal" / "torch" / "lib"
+          seen_before_7z["cusolverMg"] = (torch_lib / "cusolverMg64_12.dll").exists()
+          seen_before_7z["cudnn_adv"] = (torch_lib / "cudnn_adv64_9.dll").exists()
+          seen_before_7z["torch_cuda"] = (torch_lib / "torch_cuda.dll").exists()
+          archive_path = Path(cmd[cmd.index("-mx=7") + 1])
+          archive_path.write_bytes(b"7z-archive")
+        return subprocess.CompletedProcess(cmd, 0)
+
+      with (
+        patch.object(build_windows, "ROOT", repo),
+        patch.object(build_windows, "distributions", return_value=[]),
+        patch.object(build_windows, "find_nanazip", return_value="NanaZipC"),
+        patch.object(build_windows.subprocess, "run", side_effect=fake_run),
+      ):
+        build_windows.main()
+
+      self.assertEqual(
+        seen_before_7z,
+        {"cusolverMg": False, "cudnn_adv": False, "torch_cuda": True},
+      )
 
 
 class FrozenLamaPathTests(unittest.TestCase):

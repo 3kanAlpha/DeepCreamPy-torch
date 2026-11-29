@@ -65,6 +65,59 @@ ANIMA_COPY_METADATA = (
   "tokenizers",
   "transformers",
 )
+# Verified safe to exclude in both standard and Anima builds without breaking
+# torch/diffusers/transformers imports or PEPSI/LaMa/Anima inference.
+COMMON_EXCLUDED_MODULES = (
+  "torch.onnx",
+  "torch.contrib",
+  "torch._inductor.fx_passes",
+  "torch._inductor.kernel",
+  "torch._inductor.autoheuristic",
+  "torch._inductor.compile_worker",
+  "torch.distributed.pipelining",
+  "torch.distributed._tools",
+  "torch.utils.tensorboard",
+  "torch.utils.benchmark",
+  "networkx",
+  "pygments",
+  "rich",
+  "setuptools",
+  "pkg_resources",
+  "tensorboard",
+  "pytest",
+  "IPython",
+  "matplotlib",
+  "scipy",
+  "pandas",
+  "tkinter",
+)
+# Unused CUDA/cuDNN DLLs under _internal/torch/lib verified safe on GPU inference.
+# NOTE: cudnn_engines_runtime_compiled64_*.dll is intentionally kept because
+# cuDNN v9 requires it during cudnnFinalize().
+PRUNED_TORCH_LIB_PATTERNS = (
+  "cusolverMg64_*.dll",
+  "curand64_*.dll",
+  "nvperf_host.dll",
+  "cufftw64_*.dll",
+  "cudnn_adv64_*.dll",
+  "nvJitLink_*.dll",
+)
+# Unused files/subdirectories copied under _internal/torch by PyInstaller's
+# pyz+py torch hook.
+PRUNED_TORCH_RELATIVE_PATHS = (
+  "bin/protoc.exe",
+  "include",
+  "onnx",
+  "contrib",
+  "_inductor/fx_passes",
+  "_inductor/kernel",
+  "_inductor/autoheuristic",
+  "_inductor/compile_worker",
+  "distributed/pipelining",
+  "distributed/_tools",
+  "utils/tensorboard",
+  "utils/benchmark",
+)
 
 
 def _is_working_nanazip(executable):
@@ -149,6 +202,47 @@ def copy_notices(bundle):
         shutil.copy2(distribution.locate_file(file), target)
 
 
+def prune_torch_bundle(bundle):
+  """Remove verified unused torch CUDA DLLs and build/subpackage artifacts."""
+  torch_dir = bundle / "_internal" / "torch"
+  if not torch_dir.is_dir():
+    return 0, 0
+
+  removed_files = 0
+  removed_bytes = 0
+
+  torch_lib = torch_dir / "lib"
+  if torch_lib.is_dir():
+    seen = set()
+    for pattern in PRUNED_TORCH_LIB_PATTERNS:
+      for candidate in sorted(torch_lib.glob(pattern)):
+        if not candidate.is_file() or candidate in seen:
+          continue
+        seen.add(candidate)
+        removed_bytes += candidate.stat().st_size
+        candidate.unlink()
+        removed_files += 1
+
+  for rel_path in PRUNED_TORCH_RELATIVE_PATHS:
+    target = torch_dir / rel_path
+    if target.is_file():
+      removed_bytes += target.stat().st_size
+      target.unlink()
+      removed_files += 1
+    elif target.is_dir():
+      for file_path in target.rglob("*"):
+        if file_path.is_file():
+          removed_bytes += file_path.stat().st_size
+          removed_files += 1
+      shutil.rmtree(target)
+
+  torch_bin = torch_dir / "bin"
+  if torch_bin.is_dir() and not any(torch_bin.iterdir()):
+    torch_bin.rmdir()
+
+  return removed_files, removed_bytes
+
+
 def parse_args(argv):
   parser = argparse.ArgumentParser(
     description="Build the Windows x64 GUI bundle and its distribution 7z archive."
@@ -187,6 +281,8 @@ def main(argv=None, *, with_anima=False):
     model_data.extend(("--add-data", f"{source}:models/{mode}"))
 
   extra_pyinstaller_args = []
+  for mod in COMMON_EXCLUDED_MODULES:
+    extra_pyinstaller_args.extend(("--exclude-module", mod))
   if with_anima:
     missing_pkgs = [
       pkg for pkg in ANIMA_REQUIRED_PACKAGES if importlib.util.find_spec(pkg) is None
@@ -241,6 +337,13 @@ def main(argv=None, *, with_anima=False):
       check=True,
     )
     bundle = stage / NAME
+    removed_files, removed_bytes = prune_torch_bundle(bundle)
+    if removed_files:
+      print(
+        f"Pruned {removed_files} unused torch files "
+        f"({removed_bytes / (1024 * 1024):.1f} MiB).",
+        flush=True,
+      )
     directories = (
       (*BUNDLE_DIRECTORIES, *ANIMA_BUNDLE_DIRECTORIES)
       if with_anima
