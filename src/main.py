@@ -40,7 +40,7 @@ from model import (
 )
 from signals import Signals
 
-APP_VERSION = "3.4.2-Unofficial"
+APP_VERSION = "3.4.3-Unofficial"
 
 
 class MainWindow(QWidget):

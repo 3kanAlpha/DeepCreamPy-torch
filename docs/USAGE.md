@@ -88,11 +88,26 @@ With the **Auto Detect** tool selected (default in **Bar** mode):
    - **Dilation**: Expands detected regions outward (`0–10` px) to cover anti-aliased or compressed edges around censor bars.
 3. Commit the pending detection into the mask layer by pressing `Enter`, clicking **Apply (Enter)**, switching tools, drawing the next rectangle, or clicking **Decensor**. Press `Esc` or click **Cancel (Esc)** to discard the pending detection.
 
+#### Detecting Colored / Semi-Transparent Bars (**Color Detect** tool)
+
+For non-black/white colored bars or sharp-edged semi-transparent bars (where underlying skin or lineart bleeds through), select **Color Detect** in the toolbar:
+
+- **Connected (default, click)**: Left-click a bar to detect the connected region with similar CIELAB color as a live preview.
+  - Use `Shift+click` to add extra seed points and color samples into the current preview (useful for shaded or lineart-split semi-transparent bars).
+  - **Right-click** removes the most recent seed/color sample (or cancels the preview if only one remains).
+- **All in Rect (any order)**: Click to sample reference color(s) (`Shift+click` to add more) and drag a rectangle to detect all matching regions inside it. You can also drag the rectangle first and click to sample afterward; colors sampled in Connected mode carry over automatically.
+- **Tuning sliders**:
+  - **Tolerance**: CIELAB color distance threshold (`0–100`) from the sampled color(s). Increase to absorb shading inside semi-transparent bars.
+  - **Edge Stop**: Prevents connected flood-fill from leaking across sharp bar contours (`0` disables; higher values stop at subtler edges).
+  - **Fill Gaps**: Closes thin interior gaps caused by dark lineart bleeding through semi-transparent bars (`0–8` px).
+  - Shared **Line Filter** and **Dilation** sliders also apply in real time.
+
 When switching **Censor Type** to **Mosaic**, the active tool automatically switches to **Rect Fill** (and switches back to **Auto Detect** when returning to **Bar**).
 
 ### 3. Manual Editing Tools & Canvas Navigation
 
 - **Auto Detect**: Drag a rectangle to auto-detect black/white bars inside the selection.
+- **Color Detect**: Click (or drag a rectangle) to auto-detect colored or semi-transparent bars by color similarity. `Shift+click` adds samples/seeds; right-click undoes the last sample.
 - **Rect Fill**: Left-drag to fill a rectangle with mask; right-drag to erase a rectangle from the mask.
 - **Brush**: Paint mask strokes manually. Adjust radius via the **Brush Size** slider or `[` / `]` keys.
 - **Eraser**: Erase false positives or unwanted mask pixels manually.

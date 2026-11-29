@@ -46,10 +46,16 @@ from PySide6.QtWidgets import (
 from anima_ui import AnimaSettingsPanel
 from i18n import t
 from mask_detect import (
+  ColorDetectionParams,
+  ColorSeed,
   DetectionParams,
   apply_mask_to_image,
   clamp_rect,
   detect_censor_in_rect,
+  detect_color_connected,
+  detect_color_in_rect,
+  rgb_to_lab,
+  sample_color_at,
 )
 from model import (
   anima_availability,
@@ -62,6 +68,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_UNDO_STATES = 40
 
 TOOL_AUTO_DETECT = "auto_detect"
+TOOL_COLOR_DETECT = "color_detect"
 TOOL_RECT_FILL = "rect_fill"
 TOOL_BRUSH = "brush"
 TOOL_ERASER = "eraser"
@@ -163,6 +170,80 @@ class WrappingLabel(QLabel):
     doc.documentLayout().draw(painter, ctx)
 
 
+class ColorSwatchBar(QWidget):
+  """Compact horizontal color swatch strip that never widens its parent layout."""
+
+  def __init__(self, parent=None):
+    super().__init__(parent)
+    self._colors: list[tuple[int, int, int]] = []
+    self._empty_text: str = ""
+    self.setMinimumHeight(22)
+    self.setMaximumHeight(24)
+    self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+  def set_colors(self, colors: list[tuple[int, int, int]]) -> None:
+    self._colors = [tuple(int(c) for c in rgb) for rgb in colors]
+    if self._colors:
+      tip = ", ".join(f"RGB({r}, {g}, {b})" for r, g, b in self._colors)
+      self.setToolTip(tip)
+    else:
+      self.setToolTip(self._empty_text)
+    self.update()
+
+  def set_empty_text(self, text: str) -> None:
+    self._empty_text = text
+    if not self._colors:
+      self.setToolTip(text)
+    self.update()
+
+  def minimumSizeHint(self) -> QSize:
+    return QSize(36, 22)
+
+  def sizeHint(self) -> QSize:
+    return QSize(110, 22)
+
+  def paintEvent(self, event) -> None:
+    painter = QPainter(self)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    rect = self.contentsRect()
+    if not self._colors:
+      painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+      painter.drawText(
+        rect,
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        self._empty_text,
+      )
+      return
+
+    swatch_size = 16
+    gap = 4
+    y = rect.top() + max(0, (rect.height() - swatch_size) // 2)
+    x = rect.left()
+    total = len(self._colors)
+    fm = painter.fontMetrics()
+
+    for idx, (r, g, b) in enumerate(self._colors):
+      remaining = total - idx
+      overflow_text = f"+{remaining}"
+      overflow_w = fm.horizontalAdvance(overflow_text) + 4
+      if (
+        idx > 0
+        and x + swatch_size + (overflow_w if remaining > 1 else 0) > rect.right()
+      ):
+        painter.setPen(self.palette().color(QPalette.ColorRole.Text))
+        painter.drawText(
+          QRectF(x, rect.top(), max(1, rect.right() - x), rect.height()),
+          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+          overflow_text,
+        )
+        break
+      box = QRectF(x + 0.5, y + 0.5, swatch_size - 1, swatch_size - 1)
+      painter.setBrush(QColor(r, g, b))
+      painter.setPen(QPen(QColor("#888c96"), 1))
+      painter.drawRoundedRect(box, 3, 3)
+      x += swatch_size + gap
+
+
 class MaskCanvas(QWidget):
   """Zoomable, pannable image canvas with mask painting and live auto-detect preview."""
 
@@ -171,6 +252,9 @@ class MaskCanvas(QWidget):
   mask_changed = Signal()
   pending_changed = Signal(bool)
   auto_detect_requested = Signal(tuple)  # (left, top, right, bottom)
+  color_click_requested = Signal(int, int, bool)  # (x, y, additive)
+  color_rect_requested = Signal(tuple)  # (left, top, right, bottom)
+  color_pop_requested = Signal()
   commit_pending_requested = Signal()
 
   def __init__(self, parent=None):
@@ -193,10 +277,13 @@ class MaskCanvas(QWidget):
 
     self.pending_rect: tuple[int, int, int, int] | None = None
     self.pending_mask: np.ndarray | None = None
+    self.pending_show_box: bool = True
+    self.seed_points: list[tuple[int, int]] = []
     self._pending_rgba: np.ndarray | None = None
     self._pending_qimage = QImage()
 
     self.tool = TOOL_AUTO_DETECT
+    self.color_scope = "connected"  # "connected" or "rect"
     self.brush_size = 20
     self.view_mode = "edit"  # "edit" or "result"
     self.comparing_before = False
@@ -210,6 +297,10 @@ class MaskCanvas(QWidget):
     self._dragging_rect = False
     self._rect_start = QPointF()
     self._rect_end = QPointF()
+    self._pending_color_rect_press = False
+    self._color_rect_press_pos = QPointF()
+    self._color_rect_shift = False
+    self._color_rect_dragged = False
 
     self._painting = False
     self._paint_last_img_pos: QPointF | None = None
@@ -236,7 +327,18 @@ class MaskCanvas(QWidget):
   def set_tool(self, tool: str):
     if self.tool != tool:
       self.tool = tool
+      self._pending_color_rect_press = False
+      self._color_rect_dragged = False
+      self._dragging_rect = False
       self._update_cursor()
+      self.update()
+
+  def set_color_scope(self, scope: str):
+    if scope in ("connected", "rect") and self.color_scope != scope:
+      self.color_scope = scope
+      self._pending_color_rect_press = False
+      self._color_rect_dragged = False
+      self._dragging_rect = False
       self.update()
 
   def set_brush_size(self, size: int):
@@ -311,7 +413,12 @@ class MaskCanvas(QWidget):
     sub_rgba[sub_mask] = (*self.mask_color, 255)
 
   def set_pending_detection(
-    self, rect: tuple[int, int, int, int], roi_mask: np.ndarray
+    self,
+    rect: tuple[int, int, int, int],
+    roi_mask: np.ndarray,
+    *,
+    show_box: bool = True,
+    seed_points: list[tuple[int, int]] | None = None,
   ):
     left, top, right, bottom = rect
     if left >= right or top >= bottom or roi_mask.size == 0:
@@ -319,6 +426,8 @@ class MaskCanvas(QWidget):
       return
     self.pending_rect = (left, top, right, bottom)
     self.pending_mask = roi_mask.copy()
+    self.pending_show_box = bool(show_box)
+    self.seed_points = list(seed_points or [])
     h, w = self.pending_mask.shape
     self._pending_rgba = np.zeros((h, w, 4), dtype=np.uint8)
     self._pending_rgba[self.pending_mask] = (40, 255, 160, 255)
@@ -352,6 +461,8 @@ class MaskCanvas(QWidget):
     had_pending = self.pending_rect is not None
     self.pending_rect = None
     self.pending_mask = None
+    self.pending_show_box = True
+    self.seed_points = []
     self._pending_rgba = None
     self._pending_qimage = QImage()
     if emit_signal and had_pending:
@@ -499,7 +610,7 @@ class MaskCanvas(QWidget):
       self.setCursor(Qt.CursorShape.OpenHandCursor)
     elif not self.has_image() or self.view_mode == "result":
       self.setCursor(Qt.CursorShape.ArrowCursor)
-    elif self.tool in (TOOL_AUTO_DETECT, TOOL_RECT_FILL):
+    elif self.tool in (TOOL_AUTO_DETECT, TOOL_COLOR_DETECT, TOOL_RECT_FILL):
       self.setCursor(Qt.CursorShape.CrossCursor)
     else:
       self.setCursor(Qt.CursorShape.BlankCursor)
@@ -562,7 +673,7 @@ class MaskCanvas(QWidget):
         painter.drawImage(pending_target, self._pending_qimage)
       painter.restore()
 
-      if self.pending_rect is not None:
+      if self.pending_rect is not None and self.pending_show_box:
         left, top, right, bottom = self.pending_rect
         box = QRectF(
           self.pan.x() + left * self.zoom,
@@ -575,6 +686,28 @@ class MaskCanvas(QWidget):
         painter.setPen(pen)
         painter.drawRect(box)
 
+      if self.seed_points:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for sx, sy in self.seed_points:
+          center = QPointF(
+            self.pan.x() + (sx + 0.5) * self.zoom,
+            self.pan.y() + (sy + 0.5) * self.zoom,
+          )
+          painter.setBrush(Qt.BrushStyle.NoBrush)
+          outer_pen = QPen(QColor("#111111"), 3.0)
+          outer_pen.setCosmetic(True)
+          painter.setPen(outer_pen)
+          painter.drawEllipse(center, 5.0, 5.0)
+          inner_pen = QPen(QColor("#ffffff"), 1.5)
+          inner_pen.setCosmetic(True)
+          painter.setPen(inner_pen)
+          painter.drawEllipse(center, 5.0, 5.0)
+          painter.setPen(Qt.PenStyle.NoPen)
+          painter.setBrush(QColor("#40ffd0"))
+          painter.drawEllipse(center, 2.0, 2.0)
+        painter.restore()
+
       if self._dragging_rect:
         rect = QRectF(self._rect_start, self._rect_end).normalized()
         screen_rect = QRectF(
@@ -583,7 +716,12 @@ class MaskCanvas(QWidget):
           rect.width() * self.zoom,
           rect.height() * self.zoom,
         )
-        color = "#ffcc40" if self.tool == TOOL_AUTO_DETECT else "#40ff40"
+        if self.tool == TOOL_AUTO_DETECT:
+          color = "#ffcc40"
+        elif self.tool == TOOL_COLOR_DETECT:
+          color = "#40d8ff"
+        else:
+          color = "#40ff40"
         pen = QPen(QColor(color), 2)
         pen.setCosmetic(True)
         painter.setPen(pen)
@@ -645,6 +783,28 @@ class MaskCanvas(QWidget):
       return
 
     if event.button() == Qt.MouseButton.LeftButton:
+      if self.tool == TOOL_COLOR_DETECT:
+        additive = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self.color_scope == "connected":
+          raw_pos = self.widget_to_image(event.position(), clamp=False)
+          if (
+            0.0 <= raw_pos.x() < self.image_width
+            and 0.0 <= raw_pos.y() < self.image_height
+          ):
+            px = int(np.floor(raw_pos.x()))
+            py = int(np.floor(raw_pos.y()))
+            self.color_click_requested.emit(px, py, additive)
+        else:
+          img_pos = self.widget_to_image(event.position(), clamp=True)
+          self._pending_color_rect_press = True
+          self._color_rect_press_pos = event.position()
+          self._color_rect_shift = additive
+          self._color_rect_dragged = False
+          self._rect_start = img_pos
+          self._rect_end = img_pos
+        event.accept()
+        return
+
       if self.has_pending():
         self.commit_pending_requested.emit()
       img_pos = self.widget_to_image(event.position(), clamp=True)
@@ -660,6 +820,11 @@ class MaskCanvas(QWidget):
         self._paint_last_img_pos = img_pos
         self._paint_capsule(img_pos, img_pos, self.tool == TOOL_BRUSH)
         self.update()
+      event.accept()
+    elif (
+      event.button() == Qt.MouseButton.RightButton and self.tool == TOOL_COLOR_DETECT
+    ):
+      self.color_pop_requested.emit()
       event.accept()
     elif event.button() == Qt.MouseButton.RightButton and self.tool == TOOL_RECT_FILL:
       if self.has_pending():
@@ -679,6 +844,18 @@ class MaskCanvas(QWidget):
       self._pan_last_pos = event.position()
       self.pan += delta
       self.update()
+      event.accept()
+      return
+
+    if self._pending_color_rect_press and not self._color_rect_dragged:
+      delta = event.position() - self._color_rect_press_pos
+      if (delta.x() * delta.x() + delta.y() * delta.y()) >= 16.0:
+        self._color_rect_dragged = True
+        if self.has_pending():
+          self.commit_pending_requested.emit()
+        self._dragging_rect = True
+        self._rect_end = self.widget_to_image(event.position(), clamp=True)
+        self.update()
       event.accept()
       return
 
@@ -709,6 +886,25 @@ class MaskCanvas(QWidget):
       event.accept()
       return
 
+    if self._pending_color_rect_press and event.button() == Qt.MouseButton.LeftButton:
+      was_dragged = self._color_rect_dragged
+      press_pos = self._color_rect_press_pos
+      additive = self._color_rect_shift
+      self._pending_color_rect_press = False
+      self._color_rect_dragged = False
+      if not was_dragged:
+        raw_pos = self.widget_to_image(press_pos, clamp=False)
+        if (
+          0.0 <= raw_pos.x() < self.image_width
+          and 0.0 <= raw_pos.y() < self.image_height
+        ):
+          px = int(np.floor(raw_pos.x()))
+          py = int(np.floor(raw_pos.y()))
+          self.color_click_requested.emit(px, py, additive)
+        self.update()
+        event.accept()
+        return
+
     if self._dragging_rect and event.button() in (
       Qt.MouseButton.LeftButton,
       Qt.MouseButton.RightButton,
@@ -728,6 +924,8 @@ class MaskCanvas(QWidget):
       if left < right and top < bottom:
         if self.tool == TOOL_AUTO_DETECT and not erase_rect:
           self.auto_detect_requested.emit((left, top, right, bottom))
+        elif self.tool == TOOL_COLOR_DETECT and not erase_rect:
+          self.color_rect_requested.emit((left, top, right, bottom))
         elif self.tool == TOOL_RECT_FILL:
           self._apply_rect_fill((left, top, right, bottom), not erase_rect)
       self.update()
@@ -800,11 +998,15 @@ class MaskEditorWindow(QWidget):
 
     self.original_image: Image.Image | None = None
     self.rgb_array: np.ndarray | None = None
+    self.lab_array: np.ndarray | None = None
     self.source_path: Path | None = None
     self.output_stem: str = ""
     self.result_images: list[Image.Image] = []
     self.saved_paths: list[str] = []
     self.mask_color = tuple(int(c) for c in mask_color)
+    self._active_detect_panel: str = TOOL_AUTO_DETECT
+    self._pending_kind: str = ""  # "", "bw", "color_connected", "color_rect"
+    self._color_seeds: list[ColorSeed] = []
 
     self._build_ui()
     self.canvas.set_mask_color(self.mask_color)
@@ -836,6 +1038,7 @@ class MaskEditorWindow(QWidget):
     self.toolButtons: dict[str, QToolButton] = {}
     for tool_id in (
       TOOL_AUTO_DETECT,
+      TOOL_COLOR_DETECT,
       TOOL_RECT_FILL,
       TOOL_BRUSH,
       TOOL_ERASER,
@@ -922,6 +1125,9 @@ class MaskEditorWindow(QWidget):
     self.canvas.mask_changed.connect(self._update_ui_state)
     self.canvas.pending_changed.connect(self._on_pending_changed)
     self.canvas.auto_detect_requested.connect(self._run_auto_detect)
+    self.canvas.color_click_requested.connect(self._on_color_click_requested)
+    self.canvas.color_rect_requested.connect(self._on_color_rect_requested)
+    self.canvas.color_pop_requested.connect(self._on_color_pop_requested)
     self.canvas.commit_pending_requested.connect(self._commit_pending)
     body.addWidget(self.canvas, 1)
 
@@ -935,7 +1141,14 @@ class MaskEditorWindow(QWidget):
     detect_layout = QVBoxLayout(self.detectGroup)
     detect_layout.setSpacing(6)
 
+    # 1a. Black/White bar detection controls
+    self.bwDetectContainer = QWidget()
+    bw_layout = QVBoxLayout(self.bwDetectContainer)
+    bw_layout.setContentsMargins(0, 0, 0, 0)
+    bw_layout.setSpacing(6)
+
     mode_row = QHBoxLayout()
+    self.bwModeGroup = QButtonGroup(self)
     self.detectBlackRadio = QRadioButton()
     self.detectWhiteRadio = QRadioButton()
     self.detectBothRadio = QRadioButton()
@@ -945,32 +1158,86 @@ class MaskEditorWindow(QWidget):
       self.detectWhiteRadio,
       self.detectBothRadio,
     ):
+      self.bwModeGroup.addButton(radio)
       radio.toggled.connect(self._on_detect_params_changed)
       mode_row.addWidget(radio)
-    detect_layout.addLayout(mode_row)
+    bw_layout.addLayout(mode_row)
 
-    sliders_grid = QGridLayout()
-    sliders_grid.setSpacing(4)
+    bw_grid = QGridLayout()
+    bw_grid.setSpacing(4)
     self.blackThreshLabel, self.blackThreshSlider, self.blackThreshValue = (
-      self._add_slider_row(
-        sliders_grid, 0, "", 0, 160, 50, self._on_detect_params_changed
-      )
+      self._add_slider_row(bw_grid, 0, "", 0, 160, 50, self._on_detect_params_changed)
     )
     self.whiteThreshLabel, self.whiteThreshSlider, self.whiteThreshValue = (
       self._add_slider_row(
-        sliders_grid, 1, "", 120, 255, 220, self._on_detect_params_changed
+        bw_grid, 1, "", 120, 255, 220, self._on_detect_params_changed
       )
     )
     self.maxSatLabel, self.maxSatSlider, self.maxSatValue = self._add_slider_row(
-      sliders_grid, 2, "", 0, 120, 35, self._on_detect_params_changed
+      bw_grid, 2, "", 0, 120, 35, self._on_detect_params_changed
     )
+    bw_layout.addLayout(bw_grid)
+    detect_layout.addWidget(self.bwDetectContainer)
+
+    # 1b. Color-similarity / semi-transparent bar detection controls
+    self.colorDetectContainer = QWidget()
+    color_layout = QVBoxLayout(self.colorDetectContainer)
+    color_layout.setContentsMargins(0, 0, 0, 0)
+    color_layout.setSpacing(6)
+
+    scope_row = QHBoxLayout()
+    self.colorScopeGroup = QButtonGroup(self)
+    self.colorScopeConnectedRadio = QRadioButton()
+    self.colorScopeRectRadio = QRadioButton()
+    self.colorScopeConnectedRadio.setChecked(True)
+    for radio in (self.colorScopeConnectedRadio, self.colorScopeRectRadio):
+      self.colorScopeGroup.addButton(radio)
+      scope_row.addWidget(radio)
+    self.colorScopeConnectedRadio.toggled.connect(self._on_color_scope_changed)
+    self.colorScopeRectRadio.toggled.connect(self._on_color_scope_changed)
+    color_layout.addLayout(scope_row)
+
+    swatch_row = QHBoxLayout()
+    swatch_row.setSpacing(4)
+    self.colorSamplesLabel = QLabel()
+    self.colorSwatchBar = ColorSwatchBar()
+    self.clearColorSamplesButton = QPushButton()
+    self.clearColorSamplesButton.setSizePolicy(
+      QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+    )
+    self.clearColorSamplesButton.clicked.connect(self._clear_color_samples)
+    swatch_row.addWidget(self.colorSamplesLabel)
+    swatch_row.addWidget(self.colorSwatchBar, 1)
+    swatch_row.addWidget(self.clearColorSamplesButton)
+    color_layout.addLayout(swatch_row)
+
+    color_grid = QGridLayout()
+    color_grid.setSpacing(4)
+    self.colorTolLabel, self.colorTolSlider, self.colorTolValue = self._add_slider_row(
+      color_grid, 0, "", 0, 100, 10, self._on_detect_params_changed
+    )
+    self.colorEdgeLabel, self.colorEdgeSlider, self.colorEdgeValue = (
+      self._add_slider_row(
+        color_grid, 1, "", 0, 100, 45, self._on_detect_params_changed
+      )
+    )
+    self.colorFillGapsLabel, self.colorFillGapsSlider, self.colorFillGapsValue = (
+      self._add_slider_row(color_grid, 2, "", 0, 8, 2, self._on_detect_params_changed)
+    )
+    color_layout.addLayout(color_grid)
+    self.colorDetectContainer.setVisible(False)
+    detect_layout.addWidget(self.colorDetectContainer)
+
+    # 1c. Shared post-processing sliders (Line Filter & Dilation)
+    shared_grid = QGridLayout()
+    shared_grid.setSpacing(4)
     self.minThickLabel, self.minThickSlider, self.minThickValue = self._add_slider_row(
-      sliders_grid, 3, "", 0, 12, 3, self._on_detect_params_changed
+      shared_grid, 0, "", 0, 12, 3, self._on_detect_params_changed
     )
     self.dilationLabel, self.dilationSlider, self.dilationValue = self._add_slider_row(
-      sliders_grid, 4, "", 0, 10, 2, self._on_detect_params_changed
+      shared_grid, 1, "", 0, 10, 2, self._on_detect_params_changed
     )
-    detect_layout.addLayout(sliders_grid)
+    detect_layout.addLayout(shared_grid)
 
     pending_row = QHBoxLayout()
     self.applyPendingButton = QPushButton()
@@ -1132,6 +1399,10 @@ class MaskEditorWindow(QWidget):
         "mask_editor.tool_auto_detect",
         "mask_editor.tool_auto_detect_tooltip",
       ),
+      TOOL_COLOR_DETECT: (
+        "mask_editor.tool_color_detect",
+        "mask_editor.tool_color_detect_tooltip",
+      ),
       TOOL_RECT_FILL: (
         "mask_editor.tool_rect_fill",
         "mask_editor.tool_rect_fill_tooltip",
@@ -1177,6 +1448,23 @@ class MaskEditorWindow(QWidget):
     self.blackThreshLabel.setText(t("mask_editor.black_max"))
     self.whiteThreshLabel.setText(t("mask_editor.white_min"))
     self.maxSatLabel.setText(t("mask_editor.max_chroma"))
+
+    self.colorScopeConnectedRadio.setText(t("mask_editor.color_scope_connected"))
+    self.colorScopeConnectedRadio.setToolTip(
+      t("mask_editor.color_scope_connected_tooltip")
+    )
+    self.colorScopeRectRadio.setText(t("mask_editor.color_scope_rect"))
+    self.colorScopeRectRadio.setToolTip(t("mask_editor.color_scope_rect_tooltip"))
+    self.colorSamplesLabel.setText(t("mask_editor.color_samples_label"))
+    self.colorSwatchBar.set_empty_text(t("mask_editor.color_samples_empty"))
+    self.clearColorSamplesButton.setText(t("mask_editor.color_samples_clear"))
+    self.colorTolLabel.setText(t("mask_editor.color_tolerance"))
+    self.colorTolSlider.setToolTip(t("mask_editor.color_tolerance_tooltip"))
+    self.colorEdgeLabel.setText(t("mask_editor.color_edge_sensitivity"))
+    self.colorEdgeSlider.setToolTip(t("mask_editor.color_edge_sensitivity_tooltip"))
+    self.colorFillGapsLabel.setText(t("mask_editor.color_fill_gaps"))
+    self.colorFillGapsSlider.setToolTip(t("mask_editor.color_fill_gaps_tooltip"))
+
     self.minThickLabel.setText(t("mask_editor.line_filter"))
     self.minThickSlider.setToolTip(t("mask_editor.line_filter_tooltip"))
     self.dilationLabel.setText(t("mask_editor.dilation"))
@@ -1355,7 +1643,7 @@ class MaskEditorWindow(QWidget):
     self._update_ui_state()
 
   def _apply_tool_for_mode(self, is_mosaic: bool):
-    if is_mosaic and self.canvas.tool == TOOL_AUTO_DETECT:
+    if is_mosaic and self.canvas.tool in (TOOL_AUTO_DETECT, TOOL_COLOR_DETECT):
       self._select_tool(TOOL_RECT_FILL)
     elif not is_mosaic and self.canvas.tool == TOOL_RECT_FILL:
       self._select_tool(TOOL_AUTO_DETECT)
@@ -1426,8 +1714,12 @@ class MaskEditorWindow(QWidget):
   ):
     self.original_image = image
     self.rgb_array = np.asarray(image.convert("RGB")).copy()
+    self.lab_array = rgb_to_lab(self.rgb_array)
     self.source_path = source_path
     self.output_stem = output_stem
+    self._pending_kind = ""
+    self._color_seeds.clear()
+    self._sync_color_swatch_ui()
     self.result_images.clear()
     self.saved_paths.clear()
     self.variationCombo.blockSignals(True)
@@ -1451,11 +1743,23 @@ class MaskEditorWindow(QWidget):
 
   # --- Tools & Auto-Detection ---
 
+  def _sync_detect_panel_visibility(self):
+    show_color = self._active_detect_panel == TOOL_COLOR_DETECT
+    self.bwDetectContainer.setVisible(not show_color)
+    self.colorDetectContainer.setVisible(show_color)
+
+  def _sync_color_swatch_ui(self):
+    self.colorSwatchBar.set_colors([seed.rgb for seed in self._color_seeds])
+    self.clearColorSamplesButton.setEnabled(bool(self._color_seeds))
+
   def _select_tool(self, tool_id: str):
     if self.canvas.has_pending():
       self._commit_pending()
     if self.canvas.view_mode != "edit":
       self._set_view_mode("edit")
+    if tool_id in (TOOL_AUTO_DETECT, TOOL_COLOR_DETECT):
+      self._active_detect_panel = tool_id
+      self._sync_detect_panel_visibility()
     self.canvas.set_tool(tool_id)
     if tool_id in self.toolButtons:
       self.toolButtons[tool_id].setChecked(True)
@@ -1477,40 +1781,218 @@ class MaskEditorWindow(QWidget):
       dilation=self.dilationSlider.value(),
     )
 
+  def get_color_detection_params(self) -> ColorDetectionParams:
+    scope = "rect" if self.colorScopeRectRadio.isChecked() else "connected"
+    return ColorDetectionParams(
+      scope=scope,
+      tolerance=float(self.colorTolSlider.value()),
+      edge_sensitivity=self.colorEdgeSlider.value(),
+      fill_gaps=self.colorFillGapsSlider.value(),
+      min_thickness=self.minThickSlider.value(),
+      dilation=self.dilationSlider.value(),
+    )
+
+  def _on_color_scope_changed(self, checked: bool):
+    if not checked:
+      return
+    scope = "rect" if self.colorScopeRectRadio.isChecked() else "connected"
+    self.canvas.set_color_scope(scope)
+    if self.canvas.has_pending():
+      self._pending_kind = ""
+      self.canvas.clear_pending()
+    self._update_ui_state()
+
+  def _clear_color_samples(self):
+    if not self._color_seeds:
+      return
+    self._color_seeds.clear()
+    self._sync_color_swatch_ui()
+    if self._pending_kind == "color_connected":
+      self._pending_kind = ""
+      self.canvas.clear_pending()
+    elif self._pending_kind == "color_rect" and self.canvas.pending_rect is not None:
+      self._run_color_rect(self.canvas.pending_rect)
+      return
+    self._set_status_message(t("mask_editor.status_color_samples_cleared"))
+    self._update_ui_state()
+
   def _run_auto_detect(self, rect: tuple[int, int, int, int]):
     if self.rgb_array is None:
       return
     params = self.get_detection_params()
     clamped, roi_mask = detect_censor_in_rect(self.rgb_array, rect, params)
-    self.canvas.set_pending_detection(clamped, roi_mask)
+    self._pending_kind = "bw"
+    self.canvas.set_pending_detection(clamped, roi_mask, show_box=True)
     detected_px = int(roi_mask.sum())
     self._set_status_message(t("mask_editor.status_detected", count=detected_px))
     self._update_ui_state()
 
+  def _on_color_click_requested(self, x: int, y: int, additive: bool):
+    if self.rgb_array is None:
+      return
+    seed = sample_color_at(self.rgb_array, x, y, lab_array=self.lab_array)
+    scope = "rect" if self.colorScopeRectRadio.isChecked() else "connected"
+
+    if scope == "connected":
+      if additive and self._pending_kind == "color_connected" and self._color_seeds:
+        self._color_seeds.append(seed)
+      else:
+        if self.canvas.has_pending():
+          self._commit_pending()
+        self._color_seeds = [seed]
+      self._sync_color_swatch_ui()
+      self._run_color_connected()
+      return
+
+    # Rect scope: click samples or adds reference color(s); re-detects live if a rect is pending.
+    if additive and self._color_seeds:
+      self._color_seeds.append(seed)
+    else:
+      self._color_seeds = [seed]
+    self._sync_color_swatch_ui()
+    if self._pending_kind == "color_rect" and self.canvas.pending_rect is not None:
+      self._run_color_rect(self.canvas.pending_rect)
+    else:
+      self._set_status_message(
+        t("mask_editor.status_color_sampled", samples=len(self._color_seeds))
+      )
+      self._update_ui_state()
+
+  def _on_color_rect_requested(self, rect: tuple[int, int, int, int]):
+    if self.rgb_array is None:
+      return
+    self._run_color_rect(rect)
+
+  def _on_color_pop_requested(self):
+    scope = "rect" if self.colorScopeRectRadio.isChecked() else "connected"
+    if scope == "connected":
+      if self._pending_kind != "color_connected" or not self.canvas.has_pending():
+        return
+      if len(self._color_seeds) > 1:
+        self._color_seeds.pop()
+        self._sync_color_swatch_ui()
+        self._run_color_connected()
+      else:
+        self._color_seeds.clear()
+        self._sync_color_swatch_ui()
+        self._cancel_pending()
+      return
+
+    # Rect scope: pop the last sampled color and refresh pending rect if active.
+    if not self._color_seeds:
+      if self.canvas.has_pending():
+        self._cancel_pending()
+      return
+    self._color_seeds.pop()
+    self._sync_color_swatch_ui()
+    if self._pending_kind == "color_rect" and self.canvas.pending_rect is not None:
+      self._run_color_rect(self.canvas.pending_rect)
+    else:
+      if self._color_seeds:
+        self._set_status_message(
+          t("mask_editor.status_color_sampled", samples=len(self._color_seeds))
+        )
+      else:
+        self._set_status_message(t("mask_editor.status_color_samples_cleared"))
+      self._update_ui_state()
+
+  def _run_color_connected(self):
+    if self.rgb_array is None or not self._color_seeds:
+      return
+    params = self.get_color_detection_params()
+    rect, roi_mask = detect_color_connected(
+      self.rgb_array, self._color_seeds, params, lab_array=self.lab_array
+    )
+    seed_points = [(s.x, s.y) for s in self._color_seeds]
+    self._pending_kind = "color_connected"
+    if roi_mask.size == 0:
+      # Keep pending state & seed markers alive so adjusting sliders restores preview live.
+      sx, sy = self._color_seeds[0].x, self._color_seeds[0].y
+      self.canvas.set_pending_detection(
+        (sx, sy, sx + 1, sy + 1),
+        np.zeros((1, 1), dtype=bool),
+        show_box=False,
+        seed_points=seed_points,
+      )
+      detected_px = 0
+    else:
+      self.canvas.set_pending_detection(
+        rect, roi_mask, show_box=False, seed_points=seed_points
+      )
+      detected_px = int(roi_mask.sum())
+    self._set_status_message(
+      t(
+        "mask_editor.status_color_detected",
+        count=detected_px,
+        samples=len(self._color_seeds),
+      )
+    )
+    self._update_ui_state()
+
+  def _run_color_rect(self, rect: tuple[int, int, int, int]):
+    if self.rgb_array is None:
+      return
+    params = self.get_color_detection_params()
+    clamped, roi_mask = detect_color_in_rect(
+      self.rgb_array, rect, self._color_seeds, params, lab_array=self.lab_array
+    )
+    seed_points = [(s.x, s.y) for s in self._color_seeds]
+    self._pending_kind = "color_rect"
+    self.canvas.set_pending_detection(
+      clamped, roi_mask, show_box=True, seed_points=seed_points
+    )
+    if not self._color_seeds:
+      self._set_status_message(t("mask_editor.status_color_rect_wait_sample"))
+    else:
+      detected_px = int(roi_mask.sum())
+      self._set_status_message(
+        t(
+          "mask_editor.status_color_detected",
+          count=detected_px,
+          samples=len(self._color_seeds),
+        )
+      )
+    self._update_ui_state()
+
   def _on_detect_params_changed(self):
     self._update_detect_slider_enabled()
-    if self.canvas.pending_rect is not None and self.rgb_array is not None:
+    if self.rgb_array is None or not self.canvas.has_pending():
+      return
+    if self._pending_kind == "bw" and self.canvas.pending_rect is not None:
       self._run_auto_detect(self.canvas.pending_rect)
+    elif self._pending_kind == "color_connected" and self._color_seeds:
+      self._run_color_connected()
+    elif self._pending_kind == "color_rect" and self.canvas.pending_rect is not None:
+      self._run_color_rect(self.canvas.pending_rect)
 
   def _update_detect_slider_enabled(self):
     use_black = self.detectBlackRadio.isChecked() or self.detectBothRadio.isChecked()
     use_white = self.detectWhiteRadio.isChecked() or self.detectBothRadio.isChecked()
     self.blackThreshSlider.setEnabled(use_black)
     self.whiteThreshSlider.setEnabled(use_white)
+    self.colorEdgeSlider.setEnabled(self.colorScopeConnectedRadio.isChecked())
 
   def _commit_pending(self):
     if self.canvas.has_pending():
+      self._pending_kind = ""
       self.canvas.commit_pending()
       self._set_status_message(t("mask_editor.status_applied_mask"))
       self._update_ui_state()
 
   def _cancel_pending(self):
     if self.canvas.has_pending():
+      was_connected = self._pending_kind == "color_connected"
+      self._pending_kind = ""
       self.canvas.clear_pending()
+      if was_connected:
+        self._color_seeds.clear()
+        self._sync_color_swatch_ui()
       self._set_status_message(t("mask_editor.status_canceled_detection"))
       self._update_ui_state()
 
   def _on_pending_changed(self, has_pending: bool):
+    if not has_pending:
+      self._pending_kind = ""
     self.applyPendingButton.setEnabled(has_pending)
     self.cancelPendingButton.setEnabled(has_pending)
 
@@ -1729,6 +2211,7 @@ class MaskEditorWindow(QWidget):
 
     self.applyPendingButton.setEnabled(self.canvas.has_pending())
     self.cancelPendingButton.setEnabled(self.canvas.has_pending())
+    self.clearColorSamplesButton.setEnabled(bool(self._color_seeds))
     self._update_detect_slider_enabled()
 
     self.decensorButton.setEnabled(has_img and not self._busy)

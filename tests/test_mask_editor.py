@@ -20,13 +20,19 @@ from PySide6.QtWidgets import QApplication, QComboBox
 from decensor import Decensor
 from main import MainWindow
 from mask_detect import (
+  ColorDetectionParams,
   DetectionParams,
   apply_mask_to_image,
   detect_censor_in_rect,
+  detect_color_connected,
+  detect_color_in_rect,
+  rgb_to_lab,
+  sample_color_at,
 )
 from mask_editor import (
   TOOL_AUTO_DETECT,
   TOOL_BRUSH,
+  TOOL_COLOR_DETECT,
   TOOL_ERASER,
   TOOL_RECT_FILL,
   MaskEditorWindow,
@@ -155,6 +161,130 @@ class MaskDetectTests(unittest.TestCase):
     self.assertTrue((out[mask, :3] == (0, 255, 0)).all())
     self.assertTrue((out[mask, 3] == 77).all())
     self.assertTrue((out[~mask, :3] == (100, 120, 140)).all())
+
+  def test_rgb_to_lab_and_center_anchored_sampling(self):
+    rgb = np.full((20, 20, 3), (235, 195, 180), dtype=np.uint8)
+    # Pink bar starting at x=10
+    rgb[5:15, 10:18] = (230, 80, 160)
+    lab = rgb_to_lab(rgb)
+    # Clicking directly on the bar's left border (x=10, y=10) must not blend skin color in.
+    seed = sample_color_at(rgb, 10, 10, lab_array=lab)
+    self.assertEqual(seed.rgb, (230, 80, 160))
+
+    bw = np.array([[[0, 0, 0], [255, 255, 255]]], dtype=np.uint8)
+    bw_lab = rgb_to_lab(bw)
+    self.assertAlmostEqual(float(bw_lab[0, 0, 0]), 0.0, delta=0.5)
+    self.assertAlmostEqual(float(bw_lab[0, 1, 0]), 100.0, delta=0.5)
+
+  def test_colored_bar_connected_excludes_disconnected_same_color(self):
+    rgb = np.full((100, 120, 3), (235, 200, 185), dtype=np.uint8)
+    # Two separate pink bars
+    rgb[20:32, 15:65] = (225, 110, 175)
+    rgb[60:72, 15:65] = (225, 110, 175)
+    lab = rgb_to_lab(rgb)
+    seed = sample_color_at(rgb, 30, 25, lab_array=lab)
+
+    rect, roi = detect_color_connected(
+      rgb,
+      [seed],
+      ColorDetectionParams(
+        tolerance=18.0, edge_sensitivity=45, fill_gaps=0, min_thickness=3, dilation=0
+      ),
+      lab_array=lab,
+    )
+    self.assertEqual(rect, (15, 20, 65, 32))
+    self.assertTrue(roi.all())
+
+  def test_semitransparent_bar_edge_stopping_prevents_leak(self):
+    # Skin background with 50% white semi-transparent bar (sharp ~12.8 Delta-E step edge)
+    skin = np.array([240, 200, 185], dtype=np.float32)
+    bar_color = np.array([255, 255, 255], dtype=np.float32)
+    rgb = np.tile(skin.astype(np.uint8), (80, 100, 1))
+    alpha = 0.50
+    blended = np.rint(alpha * bar_color + (1.0 - alpha) * skin).astype(np.uint8)
+    rgb[30:45, 20:80] = blended
+    lab = rgb_to_lab(rgb)
+    seed = sample_color_at(rgb, 40, 37, lab_array=lab)
+
+    # High tolerance without edge stopping leaks into surrounding skin
+    rect_leak, _ = detect_color_connected(
+      rgb,
+      [seed],
+      ColorDetectionParams(
+        tolerance=25.0, edge_sensitivity=0, fill_gaps=0, min_thickness=0, dilation=0
+      ),
+      lab_array=lab,
+    )
+    self.assertEqual(rect_leak, (0, 0, 100, 80))
+
+    # Same high tolerance WITH edge stopping stays strictly inside the sharp-edged bar
+    rect_clean, roi_clean = detect_color_connected(
+      rgb,
+      [seed],
+      ColorDetectionParams(
+        tolerance=25.0, edge_sensitivity=70, fill_gaps=0, min_thickness=0, dilation=0
+      ),
+      lab_array=lab,
+    )
+    self.assertEqual(rect_clean, (20, 30, 80, 45))
+    self.assertTrue(roi_clean.all())
+
+  def test_semitransparent_bar_multiseed_and_fill_gaps_bridges_lineart(self):
+    # Semi-transparent light-gray bar over skin, split in half by a 2px dark lineart stroke
+    rgb = np.full((80, 100, 3), (235, 195, 180), dtype=np.uint8)
+    # Left half over light skin (tinted light pink-gray)
+    rgb[30:44, 15:48] = (205, 192, 188)
+    # 2px dark lineart bleeding through the semi-transparent bar
+    rgb[30:44, 48:50] = (90, 85, 85)
+    # Right half over shaded skin (slightly darker gray-pink)
+    rgb[30:44, 50:85] = (182, 168, 165)
+    lab = rgb_to_lab(rgb)
+
+    seed_left = sample_color_at(rgb, 25, 37, lab_array=lab)
+    seed_right = sample_color_at(rgb, 70, 37, lab_array=lab)
+    rect, roi = detect_color_connected(
+      rgb,
+      [seed_left, seed_right],
+      ColorDetectionParams(
+        tolerance=14.0, edge_sensitivity=50, fill_gaps=2, min_thickness=3, dilation=0
+      ),
+      lab_array=lab,
+    )
+    self.assertEqual(rect, (15, 30, 85, 44))
+    # Entire bar, including the 2px interior lineart gap (relative cols 33..35), is sealed
+    self.assertTrue(roi.all())
+
+  def test_color_in_rect_detects_all_matching_colored_bars_and_filters_thin_lines(self):
+    rgb = np.full((100, 120, 3), (235, 200, 185), dtype=np.uint8)
+    # Two thick cyan bars + one 2px thin cyan line
+    rgb[15:25, 20:90] = (90, 195, 220)
+    rgb[45:47, 20:90] = (90, 195, 220)
+    rgb[65:75, 20:90] = (92, 192, 218)
+    lab = rgb_to_lab(rgb)
+    seed = sample_color_at(rgb, 40, 20, lab_array=lab)
+
+    # Empty seeds returns an all-False mask of matching rect shape
+    empty_rect, empty_roi = detect_color_in_rect(
+      rgb, (10, 10, 100, 85), [], ColorDetectionParams(scope="rect"), lab_array=lab
+    )
+    self.assertEqual(empty_rect, (10, 10, 100, 85))
+    self.assertEqual(empty_roi.shape, (75, 90))
+    self.assertFalse(empty_roi.any())
+
+    rect, roi = detect_color_in_rect(
+      rgb,
+      (10, 10, 100, 85),
+      [seed],
+      ColorDetectionParams(
+        scope="rect", tolerance=15.0, fill_gaps=0, min_thickness=3, dilation=0
+      ),
+      lab_array=lab,
+    )
+    self.assertEqual(rect, (10, 10, 100, 85))
+    self.assertTrue(roi[5:15, 10:80].all())
+    self.assertTrue(roi[55:65, 10:80].all())
+    # Thin 2px line filtered out by min_thickness=3
+    self.assertFalse(roi[35:37, 10:80].any())
 
 
 class SingleImageDecensorTests(unittest.TestCase):
@@ -448,6 +578,115 @@ class MaskEditorGuiTests(unittest.TestCase):
     self.assertGreater(
       editor.statusLabel.heightForWidth(status_w_initial), status_h_initial
     )
+
+    editor.close()
+
+  def test_color_detect_connected_shift_add_right_click_pop_and_live_tuning(self):
+    editor = MaskEditorWindow(
+      {"is_mosaic": False, "model_name": "pepsi", "use_tta": True, "variations": 1}
+    )
+    editor.show()
+    self.app.processEvents()
+    initial_sidebar_w = editor.sidebarScroll.widget().width()
+
+    arr = np.full((90, 100, 3), (235, 200, 185), dtype=np.uint8)
+    # Bar 1 (pink) and Bar 2 (blue-gray)
+    arr[15:27, 15:65] = (225, 110, 175)
+    arr[55:67, 25:75] = (120, 145, 190)
+    img = Image.fromarray(arr, mode="RGB")
+    editor._set_loaded_image(img, "color_bars", source_path=None)
+
+    # Switch to Color Detect tool -> sidebar switches cleanly without widening
+    editor._select_tool(TOOL_COLOR_DETECT)
+    self.app.processEvents()
+    self.assertFalse(editor.bwDetectContainer.isVisible())
+    self.assertTrue(editor.colorDetectContainer.isVisible())
+    self.assertTrue(editor.colorEdgeSlider.isEnabled())
+    self.assertEqual(editor.sidebarScroll.widget().width(), initial_sidebar_w)
+
+    # Left-click bar 1 -> pending connected preview (no dashed box, 1 seed marker)
+    editor._on_color_click_requested(30, 20, False)
+    self.assertTrue(editor.canvas.has_pending())
+    self.assertFalse(editor.canvas.pending_show_box)
+    self.assertEqual(editor.canvas.seed_points, [(30, 20)])
+    bar1_px = int(editor.canvas.pending_mask.sum())
+    self.assertGreater(bar1_px, 0)
+
+    # Shift+click bar 2 -> adds second seed/color to same live preview
+    editor._on_color_click_requested(45, 60, True)
+    self.assertEqual(editor.canvas.seed_points, [(30, 20), (45, 60)])
+    both_px = int(editor.canvas.pending_mask.sum())
+    self.assertGreater(both_px, bar1_px)
+
+    # Live slider change (dilation) updates pending mask immediately
+    editor.dilationSlider.setValue(0)
+    no_dilate_px = int(editor.canvas.pending_mask.sum())
+    self.assertLess(no_dilate_px, both_px)
+
+    # Right-click pops only the last seed (bar 2) and keeps bar 1 preview live
+    editor._on_color_pop_requested()
+    self.assertTrue(editor.canvas.has_pending())
+    self.assertEqual(editor.canvas.seed_points, [(30, 20)])
+    self.assertEqual(int(editor.canvas.pending_mask.sum()), 12 * 50)
+
+    # Normal click on bar 2 auto-commits bar 1 into mask and previews bar 2
+    editor._on_color_click_requested(45, 60, False)
+    self.assertEqual(int(editor.canvas.mask.sum()), 12 * 50)
+    self.assertTrue(editor.canvas.has_pending())
+    self.assertEqual(editor.canvas.seed_points, [(45, 60)])
+    self.assertEqual(int(editor.canvas.pending_mask.sum()), 12 * 50)
+
+    # Right-click with 1 remaining seed cancels pending preview cleanly
+    editor._on_color_pop_requested()
+    self.assertFalse(editor.canvas.has_pending())
+    self.assertEqual(editor.canvas.seed_points, [])
+    self.assertEqual(int(editor.canvas.mask.sum()), 12 * 50)
+
+    editor.close()
+
+  def test_color_detect_rect_mode_order_free_and_mosaic_switch(self):
+    editor = MaskEditorWindow(
+      {"is_mosaic": False, "model_name": "pepsi", "use_tta": True, "variations": 1}
+    )
+    arr = np.full((90, 100, 3), (235, 200, 185), dtype=np.uint8)
+    arr[15:25, 15:80] = (100, 190, 215)
+    arr[55:65, 15:80] = (100, 190, 215)
+    editor._set_loaded_image(
+      Image.fromarray(arr, mode="RGB"), "rect_bars", source_path=None
+    )
+
+    editor._select_tool(TOOL_COLOR_DETECT)
+    editor.dilationSlider.setValue(0)
+    editor.colorScopeRectRadio.setChecked(True)
+    self.assertFalse(editor.colorEdgeSlider.isEnabled())
+
+    # Order A: drag rect first before sampling any color -> pending rect with 0 px
+    editor._on_color_rect_requested((10, 10, 90, 75))
+    self.assertTrue(editor.canvas.has_pending())
+    self.assertTrue(editor.canvas.pending_show_box)
+    self.assertEqual(int(editor.canvas.pending_mask.sum()), 0)
+
+    # Then click a bar -> samples color and live-detects BOTH matching bars inside rect
+    editor._on_color_click_requested(30, 20, False)
+    self.assertEqual(int(editor.canvas.pending_mask.sum()), 2 * 10 * 65)
+
+    # Commit and verify carryover from connected mode into rect mode
+    editor._commit_pending()
+    self.assertEqual(int(editor.canvas.mask.sum()), 2 * 10 * 65)
+    editor._clear_mask()
+
+    editor.colorScopeConnectedRadio.setChecked(True)
+    editor._on_color_click_requested(30, 20, False)
+    # Switching to rect mode keeps sampled palette
+    editor.colorScopeRectRadio.setChecked(True)
+    self.assertFalse(editor.canvas.has_pending())
+    self.assertEqual(len(editor._color_seeds), 1)
+    editor._on_color_rect_requested((10, 10, 90, 75))
+    self.assertEqual(int(editor.canvas.pending_mask.sum()), 2 * 10 * 65)
+
+    # Switching to Mosaic mode auto-switches away from TOOL_COLOR_DETECT to Rect Fill
+    editor.mosaicRadio.setChecked(True)
+    self.assertEqual(editor.canvas.tool, TOOL_RECT_FILL)
 
     editor.close()
 

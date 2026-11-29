@@ -33,7 +33,7 @@ from libs.utils import (
 )
 
 ANIMA_SUBDIRS = ("diffusion", "text_encoder", "vae", "controlnet")
-ANIMA_DEFAULT_NEGATIVE_PROMPT = "censored, bar censor, mosaic censoring"
+ANIMA_DEFAULT_NEGATIVE_PROMPT = "worst quality, censored, bar censor, mosaic censoring"
 ANIMA_DEFAULT_STEPS = 20
 ANIMA_DEFAULT_CFG = 4.0
 ANIMA_DEFAULT_LLLITE_STRENGTH = 1.0
